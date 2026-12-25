@@ -158,9 +158,15 @@ async def health_live():
     return {"status": "ok", "service": "praxis-sandbox"}
 
 
+def _configured_secret() -> str:
+    # Surrounding whitespace is ignored, as on the API side: a Secret Manager value created
+    # with `echo` ends in a newline that the API cannot send in a header.
+    return os.environ.get("SANDBOX_SHARED_SECRET", "").strip()
+
+
 def _authorized(presented: str | None) -> bool:
     """Constant-time check of the shared secret sent by the API as X-Sandbox-Token."""
-    expected = os.environ.get("SANDBOX_SHARED_SECRET", "")
+    expected = _configured_secret()
     if not expected or not presented:
         return False
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
@@ -170,7 +176,7 @@ def _authorized(presented: str | None) -> bool:
 async def execute_endpoint(req: ExecuteRequest, x_sandbox_token: str | None = Header(default=None)):
     # Anyone who can reach this port could otherwise run arbitrary code in this container.
     # Fail closed: without a configured secret the service refuses all execution.
-    if not os.environ.get("SANDBOX_SHARED_SECRET"):
+    if not _configured_secret():
         raise HTTPException(status_code=503, detail="Sandbox is not configured")
     if not _authorized(x_sandbox_token):
         raise HTTPException(status_code=401, detail="Invalid sandbox token")
