@@ -146,6 +146,79 @@ Secrets defined in `infra/gcp/main.tf`:
 Additional provider API keys (`GROQ_API_KEY`, `OPENAI_API_KEY`, etc.) should be added
 as separate secrets and mounted identically.
 
+### Code-execution sandbox (`praxis-sandbox`)
+
+Outside development the API never runs candidate code itself; it sends it to the
+`praxis-sandbox` Cloud Run service (`docker/Dockerfile.sandbox`). Every deploy path builds and
+deploys it before the API and points the API at it: `scripts/deploy.sh`,
+`scripts/deploy-cloudrun.sh`, `.github/workflows/deploy.yml` and `cloudbuild.yaml`
+(`cloudbuild-build-images.yaml` builds the image).
+
+**Access control: IAM, plus the shared secret as a second check.** The service is deployed with
+`--no-allow-unauthenticated`, and only the API's runtime service account holds `roles/run.invoker`
+on it. Cloud Run rejects every other caller with HTTP 403 before the request reaches the container.
+The API fetches a Google ID token for its own service account from the metadata server (audience
+`SANDBOX_ID_TOKEN_AUDIENCE`, the sandbox URL) and also sends `SANDBOX_SHARED_SECRET` as
+`X-Sandbox-Token`. The shared secret is not relied on alone: candidate code runs as the same Unix user
+as the sandbox server and can read that process's environment. Options not taken:
+
+- `--ingress=internal`: the API would need Direct VPC egress with all traffic routed through a VPC,
+  plus Cloud NAT for its internet egress (Supabase, Redis, LLM providers). The script-based
+  deployment has no VPC.
+- Public ingress with only the shared secret: anyone who extracts the secret could run code directly
+  and bypass the API's authentication and rate limits.
+
+**Runtime identity.** `praxis-sandbox-sa` holds no project roles, only `secretAccessor` on
+`praxis-sandbox-shared-secret`. Candidate code can reach the metadata server and act as this account,
+so it must stay powerless. Never let the sandbox run as the default compute service account.
+
+**Limits.** 1 vCPU, 512 MiB, concurrency 1 (one candidate's code per instance and a full CPU for fair
+time limits), min 0 / max 2 instances in staging and 0 / 5 in production, and a 30 s request timeout
+(a run is capped at 10 s). It uses the gen2 execution environment, a full Linux kernel, so the
+sandbox's rlimits behave as in CI. The first run after the sandbox has scaled to zero includes a cold
+start of a second or two.
+
+| Variable | Service | Value |
+|---|---|---|
+| `SANDBOX_SHARED_SECRET` | api, sandbox | Secret Manager `praxis-sandbox-shared-secret` |
+| `SANDBOX_SERVICE_URL` | api | sandbox URL (set by the deploy paths) |
+| `SANDBOX_ID_TOKEN_AUDIENCE` | api | sandbox URL (set by the deploy paths) |
+
+**One-time setup**, per project: `bash scripts/setup-sandbox.sh` (`PROJECT_ID=...` to target another
+project). It is idempotent, and `scripts/deploy.sh` and `scripts/deploy-cloudrun.sh` run it every time.
+It needs an account that can manage service accounts, secrets and IAM (e.g. Owner), and it:
+
+1. creates the service account `praxis-sandbox-sa`, and fails if it holds any project role;
+2. creates the secret `praxis-sandbox-shared-secret` with a random value (never printed; an existing
+   secret is kept);
+3. grants `roles/secretmanager.secretAccessor` on that secret to `praxis-sandbox-sa` and to the API's
+   runtime service account (the default compute service account for the script-based deploys);
+4. grants `roles/run.invoker` on `praxis-sandbox` to the API's runtime service account, once the
+   service exists. The deploy scripts also do this right after deploying the sandbox.
+
+For `.github/workflows/deploy.yml`, the deployer (`roles/run.developer`) cannot change IAM. Run the
+setup once with an admin account. After the first workflow run creates the sandbox, re-run it if the
+workflow's "Verify sandbox access control" step reports that the API cannot invoke the sandbox. The
+deployer also needs `iam.serviceAccounts.actAs` on `praxis-sandbox-sa` (`roles/iam.serviceAccountUser`).
+Set the repository variable `GCP_SANDBOX_SA` if the account has another name; for `cloudbuild.yaml`,
+use the `_SANDBOX_SA` substitution.
+
+**Rotating the secret.** Add a version, then redeploy `praxis-sandbox` and `praxis-api` back to back.
+Both read `:latest` when an instance starts, so code runs fail until both sides have the new value:
+
+```bash
+openssl rand -hex 32 | tr -d '\n' | \
+  gcloud secrets versions add praxis-sandbox-shared-secret --data-file=- --project=PROJECT_ID
+```
+
+**Verifying.** An unauthenticated `curl -X POST <sandbox-url>/execute` must return 403. The deploy
+scripts and the workflow check this after every deploy, and the workflow also checks the API's
+invoker binding.
+
+> Terraform (`infra/gcp`) does not define `praxis-sandbox` yet. Before that stack manages
+> `praxis-api`, add the sandbox there too. Otherwise `terraform apply` removes the `SANDBOX_*`
+> settings the deploy paths add to the API.
+
 ---
 
 ## 5. Staging vs. Production Separation

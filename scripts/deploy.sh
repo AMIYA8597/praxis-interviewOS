@@ -11,6 +11,11 @@ set -euo pipefail
 #   - Supabase project with database URL ready
 #   - Redis URL ready (e.g. Upstash free tier)
 #
+# Code execution: candidate code runs in the separate praxis-sandbox service
+# (private; only the API's runtime service account may invoke it). Its one-time
+# setup (service account, secret praxis-sandbox-shared-secret, IAM) is done by
+# scripts/setup-sandbox.sh, which this script runs in step 2.
+#
 # Usage:
 #   bash scripts/deploy.sh
 # =============================================================================
@@ -19,6 +24,7 @@ PROJECT_ID="tradebit-396406"
 REGION="asia-south1"
 REGISTRY="${REGION}-docker.pkg.dev/${PROJECT_ID}/praxis"
 IMAGE_TAG=$(git rev-parse --short HEAD)
+SANDBOX_SA="praxis-sandbox-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 
 echo ""
 echo "============================================"
@@ -122,6 +128,10 @@ for secret in praxis-database-url praxis-redis-url praxis-supabase-url praxis-su
 done
 echo "  Done."
 
+echo ""
+echo "  Code sandbox one-time setup (idempotent)..."
+PROJECT_ID="$PROJECT_ID" REGION="$REGION" API_SA="$SA" bash "$(dirname "$0")/setup-sandbox.sh"
+
 # ── Step 3: Build Docker images ─────────────────────────────────────────────
 
 echo ""
@@ -136,6 +146,10 @@ docker build -f docker/Dockerfile.worker -t "${REGISTRY}/praxis-worker:${IMAGE_T
 echo ""
 echo "  Worker image built."
 
+docker build -f docker/Dockerfile.sandbox -t "${REGISTRY}/praxis-sandbox:${IMAGE_TAG}" --target production . 2>&1
+echo ""
+echo "  Sandbox image built."
+
 echo ""
 echo "  Skipping realtime image (requires torch — build separately if needed)."
 echo "  To build: docker build -f docker/Dockerfile.realtime -t ${REGISTRY}/praxis-realtime:${IMAGE_TAG} --target production ."
@@ -147,6 +161,7 @@ echo "[4/6] Pushing images to Artifact Registry..."
 
 docker push "${REGISTRY}/praxis-api:${IMAGE_TAG}" 2>&1
 docker push "${REGISTRY}/praxis-worker:${IMAGE_TAG}" 2>&1
+docker push "${REGISTRY}/praxis-sandbox:${IMAGE_TAG}" 2>&1
 
 echo "  Done."
 
@@ -154,6 +169,48 @@ echo "  Done."
 
 echo ""
 echo "[5/6] Deploying to Cloud Run..."
+
+# Deploy the code sandbox first: the API needs its URL.
+# - Private: no allUsers binding; only the API's runtime SA gets run.invoker (below).
+#   Ingress stays "all" because the API reaches it over its run.app URL, not a VPC.
+# - Runs as a service account with no roles (candidate code can act as it).
+# - --set-secrets mounts the shared secret and nothing else.
+# - concurrency=1: one candidate's code per instance at a time, full CPU for
+#   fair time limits. 30s timeout covers the 10s maximum run time plus a cold start.
+# - gen2: a full Linux kernel, so the sandbox's rlimits behave as tested in CI.
+gcloud run deploy praxis-sandbox \
+  --image="${REGISTRY}/praxis-sandbox:${IMAGE_TAG}" \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --platform=managed \
+  --service-account="${SANDBOX_SA}" \
+  --no-allow-unauthenticated \
+  --ingress=all \
+  --execution-environment=gen2 \
+  --port=8001 \
+  --cpu=1 \
+  --memory=512Mi \
+  --concurrency=1 \
+  --min-instances=0 \
+  --max-instances=5 \
+  --timeout=30 \
+  --set-secrets="SANDBOX_SHARED_SECRET=praxis-sandbox-shared-secret:latest" \
+  --quiet 2>&1
+
+SANDBOX_URL=$(gcloud run services describe praxis-sandbox \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --format="value(status.url)")
+
+gcloud run services add-iam-policy-binding praxis-sandbox \
+  --region="${REGION}" \
+  --project="${PROJECT_ID}" \
+  --member="serviceAccount:${SA}" \
+  --role="roles/run.invoker" \
+  --quiet >/dev/null
+
+echo ""
+echo "  Sandbox deployed at: ${SANDBOX_URL} (private, invoker: ${SA})"
 
 # Deploy API
 gcloud run deploy praxis-api \
@@ -168,8 +225,8 @@ gcloud run deploy praxis-api \
   --min-instances=0 \
   --max-instances=3 \
   --timeout=300 \
-  --set-env-vars="APP_ENV=production,STORAGE_BACKEND=local,ENABLE_RATE_LIMIT=true,TRUSTED_PROXY_COUNT=1,DB_POOL_SIZE=2,DB_MAX_OVERFLOW=3,DB_POOL_RECYCLE_S=300,LOG_LEVEL=INFO" \
-  --set-secrets="DATABASE_URL=praxis-database-url:latest,REDIS_URL=praxis-redis-url:latest,SUPABASE_URL=praxis-supabase-url:latest,SUPABASE_ANON_KEY=praxis-supabase-anon-key:latest,OPENAI_API_KEY=praxis-openai-api-key:latest,FERNET_KEY=praxis-fernet-key:latest" \
+  --set-env-vars="APP_ENV=production,STORAGE_BACKEND=local,ENABLE_RATE_LIMIT=true,TRUSTED_PROXY_COUNT=1,DB_POOL_SIZE=2,DB_MAX_OVERFLOW=3,DB_POOL_RECYCLE_S=300,LOG_LEVEL=INFO,SANDBOX_SERVICE_URL=${SANDBOX_URL},SANDBOX_ID_TOKEN_AUDIENCE=${SANDBOX_URL}" \
+  --set-secrets="DATABASE_URL=praxis-database-url:latest,REDIS_URL=praxis-redis-url:latest,SUPABASE_URL=praxis-supabase-url:latest,SUPABASE_ANON_KEY=praxis-supabase-anon-key:latest,OPENAI_API_KEY=praxis-openai-api-key:latest,FERNET_KEY=praxis-fernet-key:latest,SANDBOX_SHARED_SECRET=praxis-sandbox-shared-secret:latest" \
   --quiet 2>&1
 
 API_URL=$(gcloud run services describe praxis-api \
@@ -209,6 +266,17 @@ if [ "$HTTP_CODE" = "200" ]; then
 else
   echo "  /health/live: FAILED (HTTP ${HTTP_CODE})"
   echo "  Check logs: gcloud run services logs read praxis-api --region=${REGION} --project=${PROJECT_ID} --limit=20"
+fi
+
+# Without an ID token Cloud Run itself must answer 403. The sandbox app never returns
+# 403, so any other status means the request reached the container: it is public.
+SANDBOX_CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST "${SANDBOX_URL}/execute" 2>/dev/null || true)
+if [ "${SANDBOX_CODE}" = "403" ]; then
+  echo "  praxis-sandbox rejects unauthenticated calls: OK"
+else
+  echo "  praxis-sandbox answered HTTP ${SANDBOX_CODE:-000} without credentials (expected 403)."
+  echo "  It may be publicly invokable. Check: gcloud run services get-iam-policy praxis-sandbox --region=${REGION} --project=${PROJECT_ID}"
+  exit 1
 fi
 
 # ── Done ─────────────────────────────────────────────────────────────────────

@@ -54,6 +54,9 @@ jobs:
     env:
       REGION: asia-south1
       IMAGE_TAG: ${{ needs.validate.outputs.image_tag }}
+      # Runtime identity of praxis-sandbox: must hold no roles (see scripts/setup-sandbox.sh).
+      SANDBOX_SA: ${{ vars.GCP_SANDBOX_SA || format('praxis-sandbox-sa@{0}.iam.gserviceaccount.com', vars.GCP_PROJECT_ID) }}
+      SANDBOX_MAX_INSTANCES: ${{ inputs.environment == 'production' && '5' || '2' }}
     steps:
     - uses: actions/checkout@v4
 
@@ -71,7 +74,7 @@ jobs:
     - name: Verify images exist in Artifact Registry
       run: |
         REGISTRY="${REGION}-docker.pkg.dev/${{ vars.GCP_REGISTRY_PROJECT }}/praxis"
-        for svc in praxis-api praxis-realtime praxis-worker; do
+        for svc in praxis-api praxis-realtime praxis-worker praxis-sandbox; do
           echo "Checking ${REGISTRY}/${svc}:${IMAGE_TAG}..."
           gcloud artifacts docker images describe "${REGISTRY}/${svc}:${IMAGE_TAG}" \
             --project=${{ vars.GCP_REGISTRY_PROJECT }} \
@@ -79,18 +82,58 @@ jobs:
             || { echo "::error::Image ${svc}:${IMAGE_TAG} not found in registry"; exit 1; }
         done
 
+    # Candidate code runs here, never on the API host. The service is private: only the
+    # API's runtime service account holds roles/run.invoker, and Cloud Run rejects any
+    # other caller before the request reaches the container. The shared secret is a
+    # second check inside it. The full configuration is passed on every deploy so the
+    # service cannot drift to the default compute SA or looser limits; --set-secrets
+    # also guarantees no other secret is ever mounted. One-time setup (service account,
+    # secret, IAM): scripts/setup-sandbox.sh.
+    - name: Deploy Sandbox
+      run: |
+        REGISTRY="${REGION}-docker.pkg.dev/${{ vars.GCP_REGISTRY_PROJECT }}/praxis"
+        gcloud run deploy praxis-sandbox \
+          --image="${REGISTRY}/praxis-sandbox:${IMAGE_TAG}" \
+          --region=${REGION} \
+          --project=${{ vars.GCP_PROJECT_ID }} \
+          --service-account="${SANDBOX_SA}" \
+          --no-allow-unauthenticated \
+          --ingress=all \
+          --execution-environment=gen2 \
+          --port=8001 \
+          --cpu=1 \
+          --memory=512Mi \
+          --concurrency=1 \
+          --min-instances=0 \
+          --max-instances="${SANDBOX_MAX_INSTANCES}" \
+          --timeout=30 \
+          --set-secrets=SANDBOX_SHARED_SECRET=praxis-sandbox-shared-secret:latest \
+          --quiet
+
     - name: Deploy API
       run: |
         REGISTRY="${REGION}-docker.pkg.dev/${{ vars.GCP_REGISTRY_PROJECT }}/praxis"
+        SANDBOX_URL=$(gcloud run services describe praxis-sandbox \
+          --region=${REGION} \
+          --project=${{ vars.GCP_PROJECT_ID }} \
+          --format="value(status.url)")
+        if [ -z "${SANDBOX_URL}" ]; then
+          echo "::error::praxis-sandbox has no URL; cannot point the API at it"
+          exit 1
+        fi
         # The rate limiter keys on the client IP. Cloud Run appends it as the last
         # X-Forwarded-For hop; with the default of 0 every request would appear to come
         # from Google's front end and all users would share one bucket.
-        # --update-env-vars merges with (does not replace) the service's existing env.
+        # SANDBOX_ID_TOKEN_AUDIENCE makes the API send a Google ID token for the private
+        # sandbox; SANDBOX_SHARED_SECRET is sent as X-Sandbox-Token.
+        # --update-env-vars / --update-secrets merge with (do not replace) the service's
+        # existing env and secrets.
         gcloud run deploy praxis-api \
           --image="${REGISTRY}/praxis-api:${IMAGE_TAG}" \
           --region=${REGION} \
           --project=${{ vars.GCP_PROJECT_ID }} \
-          --update-env-vars=TRUSTED_PROXY_COUNT=1 \
+          --update-env-vars="TRUSTED_PROXY_COUNT=1,SANDBOX_SERVICE_URL=${SANDBOX_URL},SANDBOX_ID_TOKEN_AUDIENCE=${SANDBOX_URL}" \
+          --update-secrets=SANDBOX_SHARED_SECRET=praxis-sandbox-shared-secret:latest \
           --quiet
 
     - name: Deploy Realtime
@@ -110,6 +153,38 @@ jobs:
           --region=${REGION} \
           --project=${{ vars.GCP_PROJECT_ID }} \
           --quiet
+
+    # Read-only checks, run last so a sandbox IAM problem does not hold back the other
+    # services. Granting IAM needs more than the deployer's role, so it is left to the
+    # one-time setup (scripts/setup-sandbox.sh) instead of being done here.
+    - name: Verify sandbox access control
+      run: |
+        PROJECT=${{ vars.GCP_PROJECT_ID }}
+        SANDBOX_URL=$(gcloud run services describe praxis-sandbox \
+          --region=${REGION} --project=${PROJECT} --format="value(status.url)")
+        # Without an ID token Cloud Run itself answers 403. The sandbox app never returns
+        # 403, so any other status means the request reached the container.
+        CODE=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 -X POST "${SANDBOX_URL}/execute" || true)
+        if [ "${CODE}" != "403" ]; then
+          echo "::error::praxis-sandbox answered HTTP ${CODE:-000} to an unauthenticated call (expected 403). It may be publicly invokable: remove allUsers/allAuthenticatedUsers from its IAM policy and keep the invoker IAM check enabled."
+          exit 1
+        fi
+        API_SA=$(gcloud run services describe praxis-api \
+          --region=${REGION} --project=${PROJECT} \
+          --format="value(spec.template.spec.serviceAccountName)")
+        if [ -z "${API_SA}" ]; then
+          API_SA="$(gcloud projects describe ${PROJECT} --format='value(projectNumber)')-compute@developer.gserviceaccount.com"
+        fi
+        INVOKERS=$(gcloud run services get-iam-policy praxis-sandbox \
+          --region=${REGION} --project=${PROJECT} \
+          --flatten="bindings[].members" \
+          --filter="bindings.role=roles/run.invoker" \
+          --format="value(bindings.members)")
+        if ! grep -qx "serviceAccount:${API_SA}" <<< "${INVOKERS}"; then
+          echo "::error::${API_SA} (praxis-api's runtime service account) cannot invoke praxis-sandbox, so code execution fails. One-time fix: PROJECT_ID=${PROJECT} API_SA=${API_SA} bash scripts/setup-sandbox.sh"
+          exit 1
+        fi
+        echo "praxis-sandbox rejects unauthenticated calls and ${API_SA} can invoke it."
 
   smoke-test:
     needs: [validate, deploy]

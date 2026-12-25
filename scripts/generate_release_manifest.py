@@ -48,6 +48,8 @@ def main() -> None:
     rt_digest   = os.environ.get("REALTIME_DIGEST", "UNSET")
     w_image     = os.environ.get("WORKER_IMAGE", "UNKNOWN")
     w_digest    = os.environ.get("WORKER_DIGEST", "UNSET")
+    sbx_image   = os.environ.get("SANDBOX_IMAGE", "UNKNOWN")
+    sbx_digest  = os.environ.get("SANDBOX_DIGEST", "UNSET")
 
     region          = os.environ.get("REGION", "us-central1")
     staging_project = os.environ.get("STAGING_PROJECT", "UNKNOWN")
@@ -76,6 +78,8 @@ def main() -> None:
         "realtime_digest": rt_digest,
         "worker_image": w_image,
         "worker_digest": w_digest,
+        "sandbox_image": sbx_image,
+        "sandbox_digest": sbx_digest,
         "migration_head": get_migration_head(),
         "terraform_version": tf_version,
         "python_version": py_version.replace("Python ", ""),
@@ -110,6 +114,7 @@ def main() -> None:
         ("api_digest", api_digest),
         ("realtime_digest", rt_digest),
         ("worker_digest", w_digest),
+        ("sandbox_digest", sbx_digest),
     ] if v in ("UNSET", "DIGEST_UNAVAILABLE")]
 
     if missing:

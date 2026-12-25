@@ -7,12 +7,16 @@ Execution is sandboxed:
 - Zero secrets in environment (minimal env only)
 - Network egress blocked
 - Execution in clean, empty isolated temporary directory
-- Supports remote standalone sandbox service (via SANDBOX_SERVICE_URL)
+- Supports remote standalone sandbox service (via SANDBOX_SERVICE_URL), authenticated with
+  SANDBOX_SHARED_SECRET and, for a private Cloud Run sandbox, a Google ID token
+  (SANDBOX_ID_TOKEN_AUDIENCE)
 - Resource limits (memory, execution timeout, subprocess controls)
 - Supports hidden test cases
 """
 import asyncio
+import base64
 import functools
+import json
 import logging
 import os
 import sys
@@ -119,11 +123,65 @@ def _unavailable_result(message: str) -> dict:
     }
 
 
+# A sandbox deployed on Cloud Run with --no-allow-unauthenticated only admits callers that
+# present a Google ID token for an identity holding roles/run.invoker on it. On Cloud Run the
+# API gets one for its own service account from the metadata server (no key files).
+_METADATA_IDENTITY_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+)
+_ID_TOKEN_REFRESH_MARGIN_S = 300  # tokens live an hour; refresh well before Cloud Run would reject one
+_id_token_cache: dict[str, tuple[str, float]] = {}
+
+
+def _jwt_expiry(token: str) -> Optional[float]:
+    """The `exp` claim of a JWT, read without verification: only used to decide when to refresh."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+async def _fetch_id_token(audience: str) -> Optional[str]:
+    """Google ID token for `audience` from the metadata server, cached until near expiry; None on failure."""
+    cached = _id_token_cache.get(audience)
+    if cached and cached[1] - _ID_TOKEN_REFRESH_MARGIN_S > time.time():
+        return cached[0]
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(
+                _METADATA_IDENTITY_URL,
+                params={"audience": audience},
+                headers={"Metadata-Flavor": "Google"},
+            )
+        resp.raise_for_status()
+    except Exception as e:
+        logger.error("sandbox_id_token_unavailable", extra={"error_type": type(e).__name__})
+        return None
+    token = resp.text.strip()
+    if not token:
+        return None
+    expires_at = _jwt_expiry(token)
+    if expires_at is not None:
+        _id_token_cache[audience] = (token, expires_at)
+    return token
+
+
 async def _execute_remote(sandbox_url: str, code: str, stdin_data: str, language: str, time_limit_ms: int) -> dict:
     headers = {}
-    token = os.environ.get("SANDBOX_SHARED_SECRET", "")
+    # Ignore surrounding whitespace (the sandbox does too): a Secret Manager value created with
+    # `echo` ends in a newline, which is not a valid HTTP header value.
+    token = os.environ.get("SANDBOX_SHARED_SECRET", "").strip()
     if token:
         headers["X-Sandbox-Token"] = token
+    audience = os.environ.get("SANDBOX_ID_TOKEN_AUDIENCE", "").strip()
+    if audience:
+        id_token = await _fetch_id_token(audience)
+        if not id_token:
+            # The private sandbox would reject the call anyway; fail closed without sending code.
+            return _unavailable_result("Code execution service is unavailable. Please retry.")
+        headers["Authorization"] = f"Bearer {id_token}"
     try:
         async with httpx.AsyncClient(timeout=time_limit_ms / 1000.0 + 3.0) as client:
             resp = await client.post(
