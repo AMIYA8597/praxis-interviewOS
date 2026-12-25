@@ -2,7 +2,16 @@ import { type NextRequest } from "next/server";
 import { createClient } from "@/utils/supabase/middleware";
 
 export async function middleware(request: NextRequest) {
-  const { response } = createClient(request);
+  const { supabase, getResponse } = createClient(request);
+  // Refresh the Supabase session on every navigation. Without this call the access token is
+  // never renewed here, so sessions lapse silently; the refreshed cookies are read from getResponse().
+  try {
+    await supabase.auth.getUser();
+  } catch {
+    // Best-effort: an unreachable auth server must not take every page down. Pages already
+    // handle the unauthenticated state.
+  }
+  const response = getResponse();
 
   // Enterprise Security Headers (OWASP Recommended)
   response.headers.set("X-Content-Type-Options", "nosniff");

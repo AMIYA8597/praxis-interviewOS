@@ -49,11 +49,11 @@ services:
       context: .
       dockerfile: docker/Dockerfile.sandbox
       target: production
-    ports:
-      - "8001:8001"
-    # Zero secrets passed to sandbox
+    # Internal network only (no host port): the API reaches it as http://sandbox:8001.
+    # Zero application secrets are passed to the sandbox; only the shared request secret.
     environment:
       PORT: "8001"
+      SANDBOX_SHARED_SECRET: ${SANDBOX_SHARED_SECRET:?set SANDBOX_SHARED_SECRET in .env}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8001/health/live"]
       interval: 5s
@@ -70,6 +70,7 @@ services:
     env_file: .env
     environment:
       SANDBOX_SERVICE_URL: "http://sandbox:8001"
+      SANDBOX_SHARED_SECRET: ${SANDBOX_SHARED_SECRET:?set SANDBOX_SHARED_SECRET in .env}
     depends_on:
       postgres:
         condition: service_healthy

@@ -82,10 +82,15 @@ jobs:
     - name: Deploy API
       run: |
         REGISTRY="${REGION}-docker.pkg.dev/${{ vars.GCP_REGISTRY_PROJECT }}/praxis"
+        # The rate limiter keys on the client IP. Cloud Run appends it as the last
+        # X-Forwarded-For hop; with the default of 0 every request would appear to come
+        # from Google's front end and all users would share one bucket.
+        # --update-env-vars merges with (does not replace) the service's existing env.
         gcloud run deploy praxis-api \
           --image="${REGISTRY}/praxis-api:${IMAGE_TAG}" \
           --region=${REGION} \
           --project=${{ vars.GCP_PROJECT_ID }} \
+          --update-env-vars=TRUSTED_PROXY_COUNT=1 \
           --quiet
 
     - name: Deploy Realtime

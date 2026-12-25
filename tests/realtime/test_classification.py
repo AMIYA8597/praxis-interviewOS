@@ -18,7 +18,10 @@ class MockRedis:
         self.store[key] = value
 
 class MockRouter:
+    calls = 0
+
     async def route(self, task: str, context: RoutingContext, method_name: str, **kw):
+        self.calls += 1
         messages = kw.get("messages", [])
 
         # Check all messages for a timeout signal
@@ -94,12 +97,17 @@ async def test_classification_logic():
     assert res_timeout.confidence == 0.5
     
     print("\n--- 4. Testing Redis Caching ---")
-    start = time.perf_counter()
-    # Cache hit
-    res_cache = await classifier.classify("Tell me about your background")
-    elapsed_cached = (time.perf_counter() - start) * 1000
-    print(f"Cache hit latency: {elapsed_cached:.3f}ms")
-    assert elapsed_cached < 10, "Cache retrieval should be instant"
+    # Assert on behaviour, not wall-clock time: a cache hit must not call the model again.
+    # (Latency assertions here were load-dependent and failed intermittently in the full suite.)
+    # Under load a call can exceed the 120ms budget and so is not cached; retry a few times.
+    probe = "Tell me about your background"
+    for _ in range(3):
+        await classifier.classify(probe)
+    calls_before = router.calls
+    res_cache = await classifier.classify(probe)
+    print(f"Router calls for repeated classification: {router.calls - calls_before}")
+    assert router.calls == calls_before, "repeated classification should be served from the cache"
+    assert res_cache.is_question is True
 
 if __name__ == "__main__":
     asyncio.run(test_classification_logic())

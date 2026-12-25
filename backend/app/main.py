@@ -29,6 +29,7 @@ from backend.app.api.exports import router as exports_router
 from backend.app.core.bootstrap import build_gateway, configure_logging, configure_tracing
 from backend.app.core.context import request_id_context  # noqa: F401  (re-exported for older imports)
 from backend.app.core.queue import create_arq_pool
+from backend.app.db.schema_patches import apply_startup_schema_patches
 from backend.app.db.session import create_engine, create_session_factory
 from backend.app.exceptions import register_exception_handlers
 from backend.app.middleware import RequestIdMiddleware
@@ -64,13 +65,9 @@ def create_app(cfg: Settings | None = None) -> FastAPI:
         app.state.object_storage = get_storage_client()
         app.state.ai_gateway = build_gateway(settings, redis_pool, app.state.db_session_factory)
 
-        # Run idempotent schema patches that may not have been applied yet.
-        async with app.state.db_session_factory() as db:
-            from sqlalchemy import text
-            for col in ("company", "role", "source", "recruiter", "interview_round", "next_action", "notes"):
-                await db.execute(text(f"ALTER TABLE applications ADD COLUMN IF NOT EXISTS {col} text"))
-            await db.commit()
-            logger.info("schema_patch_applied", extra={"table": "applications"})
+        # Self-heal for databases that missed a migration. Best-effort and time-bounded: the API
+        # must start (and pass liveness) even when the database is unreachable.
+        await apply_startup_schema_patches(engine)
 
         logger.info(
             "backend_ready",

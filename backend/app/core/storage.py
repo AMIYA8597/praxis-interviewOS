@@ -153,9 +153,20 @@ class SupabaseStorage:
         if resp.status_code >= 300:
             raise StorageError(f"Supabase sign_url failed with status {resp.status_code}")
         data = resp.json()
-        signed_path = data.get("signedURL") or data.get("signedUrl", "")
-        base_url = self.base.rsplit("/storage/v1/", 1)[0]
-        return f"{base_url}{signed_path}" if signed_path.startswith("/") else signed_path
+        signed_path = data.get("signedURL") or data.get("signedUrl") or ""
+        if not signed_path:
+            raise StorageError("Supabase sign_url returned no signed URL")
+        if signed_path.startswith(("http://", "https://")):
+            return signed_path
+        # Supabase returns a path relative to the storage API root, e.g. "/object/sign/<bucket>/<key>?token=…",
+        # so the absolute URL is "<project>/storage/v1" + path. The root is everything before "/object/".
+        storage_root = self.base.rsplit("/object/", 1)[0]
+        if not signed_path.startswith("/"):
+            signed_path = "/" + signed_path
+        if signed_path.startswith("/storage/v1/"):
+            project_root = storage_root.rsplit("/storage/v1", 1)[0]
+            return f"{project_root}{signed_path}"
+        return f"{storage_root}{signed_path}"
 
     async def save(self, file_content: bytes, filename: str, path: str) -> str:
         return await self.put(f"{path.strip('/')}/{filename}", file_content)

@@ -79,13 +79,23 @@ async def test_verified_jwt_sets_rls_claims(monkeypatch):
 
     request.app.state.db_session_factory = lambda: DummyContext()
 
+    # The identity is applied by an after_begin hook (so it survives mid-request commits).
+    # Capture the hook instead of attaching it to the mock session.
+    import backend.app.dependencies as deps
+    hooks = {}
+    monkeypatch.setattr(deps.event, "listen", lambda target, name, fn: hooks.update({name: fn}))
+
     gen = get_db_session(request)
     session = await anext(gen)
-    
+
     assert session is mock_session
     mock_verify.assert_awaited_once_with(valid_token, None)
-    
-    # Assert set_config was called with the exact verified claims
-    set_config_calls = [q for q in executed_queries if "set_config" in q[0]]
-    assert len(set_config_calls) == 1
-    assert "verified-user-456" in set_config_calls[0][1]["claims"]
+    assert "after_begin" in hooks
+
+    # Simulate the start of a Postgres transaction on this session.
+    pg_conn = MagicMock()
+    pg_conn.dialect.name = "postgresql"
+    hooks["after_begin"](mock_session, MagicMock(), pg_conn)
+    set_config_calls = pg_conn.execute.call_args.args
+    assert "set_config" in str(set_config_calls[0])
+    assert "verified-user-456" in set_config_calls[1]["claims"]

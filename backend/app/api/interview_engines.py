@@ -3,7 +3,7 @@ Phase 61-65 — Interviewer Personality, System Design Engine, Coding Engine, Be
 """
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,18 @@ from backend.app.services import interviewer_personality as personality_svc
 from backend.app.services import system_design_engine as sd_svc
 
 router = APIRouter(tags=["interview-engines"], responses=COMMON_ERROR_RESPONSES)
+
+
+async def _require_owned_session(db, session_id: uuid.UUID, candidate_id: str) -> None:
+    """Explicit ownership check on top of RLS: the caller must own the practice session."""
+    row = (
+        await db.execute(
+            text("SELECT 1 FROM practice_sessions WHERE id = CAST(:sid AS uuid) AND candidate_id = CAST(:cid AS uuid)"),
+            {"sid": str(session_id), "cid": candidate_id},
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
 
 
 # ── Phase 61: Interviewer Personality ──────────────────────────────────────
@@ -40,6 +52,7 @@ async def set_personality(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                             detail=f"Invalid personality. Choose from: {valid}")
 
+    await _require_owned_session(db, body.session_id, candidate["id"])
     desc = personality_svc.get_personality_description(body.personality)
     await db.execute(text("""
         INSERT INTO session_interviewer_config (session_id, personality, description)
@@ -96,10 +109,11 @@ async def analyze_diagram(
 # ── Phase 64: Coding Engine ─────────────────────────────────────────────────
 
 class CodeRunRequest(BaseModel):
-    code: str
-    test_cases: list[dict]
+    code: str = Field(..., max_length=50_000)
+    test_cases: list[dict] = Field(..., max_length=20)
     language: str = "python"
-    time_limit_ms: int = 2000
+    # Bounded: an unbounded limit lets one request hold a sandbox worker indefinitely.
+    time_limit_ms: int = Field(2000, ge=100, le=10_000)
 
 
 @router.post("/sessions/{session_id}/code/run")
@@ -115,6 +129,7 @@ async def run_code(
     if len(body.test_cases) > 20:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                             detail="Maximum 20 test cases per run.")
+    await _require_owned_session(db, session_id, candidate["id"])
     return await code_svc.run_code_against_tests(
         db, str(session_id), body.code, body.test_cases,
         body.language, body.time_limit_ms,
@@ -127,6 +142,7 @@ async def get_code_state(
     candidate: dict = Depends(get_current_candidate),
     db: AsyncSession = Depends(get_db_session),
 ):
+    await _require_owned_session(db, session_id, candidate["id"])
     state = await code_svc.get_coding_state(db, str(session_id))
     if state is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,

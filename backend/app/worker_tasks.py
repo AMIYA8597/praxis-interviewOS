@@ -127,15 +127,35 @@ def _gateway(ctx: Dict[str, Any]):
 import contextlib
 
 @contextlib.asynccontextmanager
-async def user_db_conn(db_engine, candidate_id: str):
+async def user_db_conn(db_engine, profile_id: str):
+    """Transaction whose RLS identity is the owning *profile* (JWT `sub` == profiles.id).
+
+    The policies compare `auth.uid()` with `candidates.profile_id`, so passing the
+    candidate id here would match no rows under an RLS-enforced role.
+    """
     async with db_engine.begin() as conn:
-        claims = json.dumps({"sub": candidate_id})
+        claims = json.dumps({"sub": str(profile_id)})
         if getattr(getattr(db_engine, "dialect", None), "name", "") != "sqlite":
             await conn.execute(text("SELECT set_config('request.jwt.claims', :claims, true)"), {"claims": claims})
         yield conn
 
-async def _set_doc_status(db_engine, candidate_id: str, document_id: str, status: str, error: Optional[str] = None) -> None:
-    async with user_db_conn(db_engine, candidate_id) as conn:
+
+async def resolve_profile_id(ctx: Dict[str, Any], candidate_id: str) -> str:
+    """Look up the profile that owns a candidate (needs the elevated engine: RLS hides it otherwise)."""
+    engine = ctx.get("admin_db_engine") or ctx["db_engine"]
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text("SELECT profile_id FROM candidates WHERE id = CAST(:cid AS uuid)"), {"cid": candidate_id}
+            )
+        ).first()
+    if row is None or row[0] is None:
+        raise PermanentJobError(f"candidate {candidate_id} not found")
+    return str(row[0])
+
+
+async def _set_doc_status(db_engine, profile_id: str, candidate_id: str, document_id: str, status: str, error: Optional[str] = None) -> None:
+    async with user_db_conn(db_engine, profile_id) as conn:
         await conn.execute(
             text("UPDATE documents SET processing_status = :s, error_message = :e WHERE id = :id AND candidate_id = :cid"),
             {"s": status, "e": error, "id": document_id, "cid": candidate_id},
@@ -157,8 +177,11 @@ async def process_resume(ctx: Dict[str, Any], document_id: str):
         doc = (
             await conn.execute(
                 text("""
-                    SELECT d.id, d.candidate_id, d.storage_path, d.mime_type, d.original_filename, r.id AS resume_id
-                    FROM documents d LEFT JOIN resumes r ON r.document_id = d.id
+                    SELECT d.id, d.candidate_id, d.storage_path, d.mime_type, d.original_filename, r.id AS resume_id,
+                           c.profile_id
+                    FROM documents d
+                    JOIN candidates c ON c.id = d.candidate_id
+                    LEFT JOIN resumes r ON r.document_id = d.id
                     WHERE d.id = :id
                 """),
                 {"id": document_id},
@@ -167,8 +190,9 @@ async def process_resume(ctx: Dict[str, Any], document_id: str):
     if doc is None:
         raise PermanentJobError(f"document {document_id} not found")
     candidate_id = str(doc.candidate_id)
+    profile_id = str(doc.profile_id)
     bind(candidate_id=candidate_id)
-    await _set_doc_status(db, candidate_id, document_id, "parsing")
+    await _set_doc_status(db, profile_id, candidate_id, document_id, "parsing")
 
     storage = ctx.get("storage") or get_storage_client()
     try:
@@ -176,18 +200,18 @@ async def process_resume(ctx: Dict[str, Any], document_id: str):
     except Exception as e:
         # Missing blob is permanent; transient storage errors are retried by the wrapper.
         if "not found" in str(e).lower():
-            await _set_doc_status(db, candidate_id, document_id, "failed", "Uploaded file is missing from storage")
+            await _set_doc_status(db, profile_id, candidate_id, document_id, "failed", "Uploaded file is missing from storage")
             raise PermanentJobError("blob missing") from e
         raise
 
     try:
         content = await dp.run_in_thread(dp.extract_text, raw, doc.mime_type, doc.original_filename or "")
     except DocumentParseError as e:
-        await _set_doc_status(db, candidate_id, document_id, "failed", str(e))
+        await _set_doc_status(db, profile_id, candidate_id, document_id, "failed", str(e))
         raise PermanentJobError(str(e)) from e
     logger.info("resume_parsed", extra={"document_id": document_id, "text_chars": len(content)})
 
-    await _set_doc_status(db, candidate_id, document_id, "embedding")
+    await _set_doc_status(db, profile_id, candidate_id, document_id, "embedding")
     chunks = await dp.run_in_thread(dp.chunk, content)
 
     embeddings: Optional[List[List[float]]] = None
@@ -201,20 +225,23 @@ async def process_resume(ctx: Dict[str, Any], document_id: str):
         warning = "Semantic embeddings unavailable; keyword search only"
         logger.error("embedding_failed_degraded", extra={"document_id": document_id, "error_type": type(e).__name__})
 
-    async with user_db_conn(db, candidate_id) as conn:
+    async with user_db_conn(db, profile_id) as conn:
         stored = await dp.store_chunks(conn, document_id, chunks, embeddings)
     logger.info("resume_chunks_stored", extra={"document_id": document_id, "chunks": stored, "embedded": embeddings is not None})
 
-    extracted = await _extract_resume_profile(ctx, candidate_id, content)
+    extracted = await _extract_resume_profile(ctx, profile_id, content)
     if extracted is not None and doc.resume_id is not None:
-        await _persist_resume_profile(db, candidate_id, str(doc.resume_id), extracted)
+        await _persist_resume_profile(db, profile_id, candidate_id, str(doc.resume_id), extracted)
 
-    await _set_doc_status(db, candidate_id, document_id, "ready", warning)
+    await _set_doc_status(db, profile_id, candidate_id, document_id, "ready", warning)
     return {"status": "ready", "chunks": stored, "embedded": embeddings is not None, "extracted": extracted is not None}
 
 
-async def _extract_resume_profile(ctx, candidate_id: str, content: str):
-    """LLM structured extraction. Failure is non-fatal (chunks are still searchable)."""
+async def _extract_resume_profile(ctx, profile_id: str, content: str):
+    """LLM structured extraction. Failure is non-fatal (chunks are still searchable).
+
+    `profile_id` is the billing/consent principal used by the gateway (usage_events.profile_id).
+    """
     from praxis_ai_gateway.prompt_builder import PromptBuilder
     from praxis_ai_gateway.router import RoutingContext
     from praxis_ai_gateway.schemas.resume import ExtractedResumeProfile
@@ -229,7 +256,7 @@ async def _extract_resume_profile(ctx, candidate_id: str, content: str):
     try:
         resp = await _gateway(ctx).route(
             "reasoning",
-            RoutingContext(user_id=candidate_id, zero_spend_mode=True),
+            RoutingContext(user_id=profile_id, zero_spend_mode=True),
             "structured",
             messages=builder.build(),
             schema=ExtractedResumeProfile,
@@ -240,8 +267,8 @@ async def _extract_resume_profile(ctx, candidate_id: str, content: str):
         return None
 
 
-async def _persist_resume_profile(db, candidate_id: str, resume_id: str, profile) -> None:
-    async with user_db_conn(db, candidate_id) as conn:
+async def _persist_resume_profile(db, profile_id: str, candidate_id: str, resume_id: str, profile) -> None:
+    async with user_db_conn(db, profile_id) as conn:
         version_no = (
             await conn.execute(
                 text("SELECT COALESCE(MAX(version_number), 0) + 1 FROM resume_versions WHERE resume_id = CAST(:r AS uuid)"),
@@ -326,16 +353,22 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
     async with admin_db.begin() as conn:
         row = (
             await conn.execute(
-                text("SELECT id, candidate_id, raw_jd_text FROM jobs WHERE id = :id"), {"id": job_id}
+                text("""
+                    SELECT j.id, j.candidate_id, j.raw_jd_text, c.profile_id
+                    FROM jobs j JOIN candidates c ON c.id = j.candidate_id
+                    WHERE j.id = :id
+                """),
+                {"id": job_id},
             )
         ).first()
         if row is None:
             raise PermanentJobError(f"job {job_id} not found")
-            
+
     candidate_id = str(row.candidate_id)
+    profile_id = str(row.profile_id)
     bind(candidate_id=candidate_id)
-    
-    async with user_db_conn(db, candidate_id) as conn:
+
+    async with user_db_conn(db, profile_id) as conn:
         await conn.execute(
             text("UPDATE jobs SET processing_status = 'parsing', error_message = NULL WHERE id = :id"),
             {"id": job_id},
@@ -351,7 +384,7 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
     try:
         resp = await _gateway(ctx).route(
             "reasoning",
-            RoutingContext(user_id=candidate_id, zero_spend_mode=True),
+            RoutingContext(user_id=profile_id, zero_spend_mode=True),
             "structured",
             messages=builder.build(),
             schema=ExtractedJobBlueprint,
@@ -360,7 +393,7 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
     except Exception as e:
         if int(ctx.get("job_try", 1) or 1) < DEFAULT_MAX_TRIES:
             raise
-        async with user_db_conn(db, candidate_id) as conn:
+        async with user_db_conn(db, profile_id) as conn:
             await conn.execute(
                 text("UPDATE jobs SET processing_status = 'failed', error_message = :e WHERE id = :id"),
                 {"id": job_id, "e": "AI analysis unavailable; please retry later"},
@@ -369,7 +402,7 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
 
     topics = [t.topic[:200] for t in bp.likely_topics][:20]
     top_skills = [r.skill_text for r in bp.job_requirements if r.priority == "required"][:15]
-    async with user_db_conn(db, candidate_id) as conn:
+    async with user_db_conn(db, profile_id) as conn:
         blueprint_id = (
             await conn.execute(
                 text("""
@@ -408,7 +441,9 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
                 reqs,
             )
 
-        # Compute explainable match against candidate facts
+        # Compute explainable match against candidate facts. The match is optional: it runs in
+        # a SAVEPOINT so a failure rolls back only this step. Without it, a failed statement
+        # would leave the transaction aborted and the 'ready' status update below would fail too.
         try:
             from sqlalchemy.ext.asyncio import AsyncSession
             from backend.app.repositories import jobs as jobs_repo
@@ -418,15 +453,16 @@ async def analyze_job(ctx: Dict[str, Any], job_id: str):
             match_res = await compute_explainable_match(db, candidate_id, req_dicts)
             overall_pct = match_res.get("overall_score_percentage", 0)
             score_fraction = round(overall_pct / 100.0, 2)
-            session = AsyncSession(bind=conn, expire_on_commit=False)
-            await jobs_repo.upsert_match(
-                session,
-                job_id=job_id,
-                candidate_id=candidate_id,
-                overall_score=score_fraction,
-                methodology_version=match_res.get("methodology", "hybrid_rag_rrf_v1"),
-                breakdown=match_res.get("breakdown", []),
-            )
+            async with conn.begin_nested():
+                session = AsyncSession(bind=conn, expire_on_commit=False)
+                await jobs_repo.upsert_match(
+                    session,
+                    job_id=job_id,
+                    candidate_id=candidate_id,
+                    overall_score=score_fraction,
+                    methodology_version=match_res.get("methodology", "hybrid_rag_rrf_v1"),
+                    breakdown=match_res.get("breakdown", []),
+                )
         except Exception as e:
             logger.warning("compute_job_match_failed", extra={"job_id": job_id, "error_type": type(e).__name__})
         await conn.execute(
@@ -454,25 +490,31 @@ async def generate_session_debrief_job(ctx: Dict[str, Any], session_id: str):
     async with admin_db.begin() as conn:
         owner = (
             await conn.execute(
-                text("SELECT candidate_id FROM practice_sessions WHERE id = CAST(:s AS uuid)"), {"s": session_id}
+                text("""
+                    SELECT ps.candidate_id, c.profile_id
+                    FROM practice_sessions ps JOIN candidates c ON c.id = ps.candidate_id
+                    WHERE ps.id = CAST(:s AS uuid)
+                """),
+                {"s": session_id},
             )
         ).first()
         if owner is None:
             raise PermanentJobError(f"session {session_id} not found")
-            
+
     candidate_id = str(owner[0])
+    profile_id = str(owner[1])
     bind(candidate_id=candidate_id)
-    
+
     from backend.app.db.session import create_session_factory
-    # We must ensure the session uses the jwt claims, but generate_session_debrief expects a Session object.
-    # The simplest way is to manually run set_config on the session before passing it down.
+    # generate_session_debrief expects a Session, so set the RLS identity (profile) on it directly.
     factory = create_session_factory(db)
     import json
-    claims = json.dumps({"sub": candidate_id})
+    claims = json.dumps({"sub": profile_id})
     async with factory() as session:
         if getattr(getattr(session.bind, "dialect", None), "name", "") != "sqlite":
             await session.execute(text("SELECT set_config('request.jwt.claims', :claims, true)"), {"claims": claims})
-        result = await generate_session_debrief(session_id, session, _gateway(ctx), user_id=candidate_id)
+        # user_id is the billing/consent principal (profile), matching the API's RoutingContext.
+        result = await generate_session_debrief(session_id, session, _gateway(ctx), user_id=profile_id)
         await persist_session_debrief(session, session_id, result)
         await session.commit()
     return {"status": "ready"}
@@ -488,7 +530,10 @@ async def delete_candidate_account_job(ctx: Dict[str, Any], deletion_job_id: str
     from backend.app.core.storage import get_storage_client
 
     db = ctx["db_engine"]
-    async with user_db_conn(db, candidate_id) as conn:
+    # deletion_jobs has no UPDATE policy for end users (the worker owns status transitions),
+    # so status writes use the elevated engine. The cascade below removes candidate rows.
+    admin_db = ctx.get("admin_db_engine", db)
+    async with admin_db.begin() as conn:
         await conn.execute(
             text("UPDATE deletion_jobs SET status = 'running', updated_at = NOW() WHERE id = :id"),
             {"id": deletion_job_id},
@@ -497,15 +542,12 @@ async def delete_candidate_account_job(ctx: Dict[str, Any], deletion_job_id: str
         storage = ctx.get("storage") or get_storage_client()
     except Exception:
         storage = None
-        
-    # DeletionService might need an AsyncSession or a Connection. We need to wrap it if it uses the db engine directly.
-    # Actually, DeletionService probably creates its own connections or uses the engine. We'll let it use admin_db to delete everything safely.
-    admin_db = ctx.get("admin_db_engine", db)
+
     service = DeletionService(db=admin_db, storage_client=storage)
     try:
         summary = await service.process_deletion_job(candidate_id)
     except Exception as e:
-        async with user_db_conn(db, candidate_id) as conn:
+        async with admin_db.begin() as conn:
             await conn.execute(
                 text("""
                     UPDATE deletion_jobs SET status = 'failed', error_message = :err, updated_at = NOW()
@@ -514,7 +556,7 @@ async def delete_candidate_account_job(ctx: Dict[str, Any], deletion_job_id: str
                 {"id": deletion_job_id, "err": f"{type(e).__name__}"},
             )
         raise
-    async with user_db_conn(db, candidate_id) as conn:
+    async with admin_db.begin() as conn:
         await conn.execute(
             text("""
                 UPDATE deletion_jobs
@@ -524,6 +566,7 @@ async def delete_candidate_account_job(ctx: Dict[str, Any], deletion_job_id: str
             """),
             {"id": deletion_job_id, "summary": json.dumps(summary, default=str)},
         )
+    logger.info("account_deletion_completed", extra={"deletion_job_id": deletion_job_id})
     return {"status": "completed", "summary": summary}
 
 
@@ -545,16 +588,17 @@ async def generate_study_material_job(ctx: Dict[str, Any], topic: str, difficult
     builder.add_system("Generate one technical interview study question and a comprehensive reference answer.")
     builder.add_untrusted("requested_topic", "user_input", f"Topic: {topic}\nDifficulty: {difficulty}")
     builder.add_output_schema(GeneratedMaterial)
+    profile_id = await resolve_profile_id(ctx, candidate_id)
     resp = await _gateway(ctx).route(
         "reasoning",
-        RoutingContext(user_id=candidate_id, zero_spend_mode=True),
+        RoutingContext(user_id=profile_id, zero_spend_mode=True),
         "structured",
         messages=builder.build(),
         schema=GeneratedMaterial,
     )
     parsed: GeneratedMaterial = resp.result
     item_id = str(uuid.uuid4())
-    async with user_db_conn(ctx["db_engine"], candidate_id) as conn:
+    async with user_db_conn(ctx["db_engine"], profile_id) as conn:
         await conn.execute(
             text("""
                 INSERT INTO study_items (id, candidate_id, topic, source, prompt, reference_answer, difficulty)
@@ -691,7 +735,8 @@ async def run_data_export(ctx: Dict[str, Any], export_id: str, candidate_id: str
     try:
         payload: dict = {"export_id": export_id, "candidate_id": candidate_id, "exported_at": datetime.now(timezone.utc).isoformat()}
 
-        async with user_db_conn(db, candidate_id) as conn:
+        profile_id = await resolve_profile_id(ctx, candidate_id)
+        async with user_db_conn(db, profile_id) as conn:
             def _rows(rs):
                 return [dict(r._mapping) for r in rs.fetchall()]
 

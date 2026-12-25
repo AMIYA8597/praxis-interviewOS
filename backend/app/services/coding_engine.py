@@ -95,6 +95,69 @@ _LANGUAGE_CONFIGS = {
 }
 
 
+_DEVELOPMENT_ENVS = {"development", "dev", "local", "test"}
+
+
+def _local_execution_allowed() -> bool:
+    """Running candidate code on the API host is only acceptable for local development.
+
+    Production-like environments must use the isolated SANDBOX_SERVICE_URL service.
+    ALLOW_LOCAL_CODE_EXECUTION=true is an explicit, deliberate override for ops.
+    """
+    if os.environ.get("ALLOW_LOCAL_CODE_EXECUTION", "").strip().lower() == "true":
+        return True
+    return os.environ.get("APP_ENV", "development").strip().lower() in _DEVELOPMENT_ENVS
+
+
+def _unavailable_result(message: str) -> dict:
+    return {
+        "stdout": "",
+        "stderr": message,
+        "runtime_ms": 0,
+        "timed_out": False,
+        "error": True,
+    }
+
+
+async def _execute_remote(sandbox_url: str, code: str, stdin_data: str, language: str, time_limit_ms: int) -> dict:
+    headers = {}
+    token = os.environ.get("SANDBOX_SHARED_SECRET", "")
+    if token:
+        headers["X-Sandbox-Token"] = token
+    try:
+        async with httpx.AsyncClient(timeout=time_limit_ms / 1000.0 + 3.0) as client:
+            resp = await client.post(
+                f"{sandbox_url.rstrip('/')}/execute",
+                json={
+                    "code": code,
+                    "stdin_data": stdin_data,
+                    "language": language,
+                    "time_limit_ms": time_limit_ms,
+                },
+                headers=headers,
+            )
+    except Exception as e:
+        logger.warning("remote_sandbox_unreachable", extra={"error_type": type(e).__name__})
+        return _unavailable_result("Code execution service is unavailable. Please retry.")
+
+    if resp.status_code != 200:
+        logger.error("remote_sandbox_rejected", extra={"status": resp.status_code})
+        return _unavailable_result("Code execution service is unavailable. Please retry.")
+    try:
+        body = resp.json()
+    except ValueError:
+        return _unavailable_result("Code execution service returned an invalid response.")
+    if not isinstance(body, dict) or "timed_out" not in body:
+        return _unavailable_result("Code execution service returned an invalid response.")
+    return {
+        "stdout": str(body.get("stdout", ""))[:10000],
+        "stderr": str(body.get("stderr", ""))[:2000],
+        "runtime_ms": int(body.get("runtime_ms", 0) or 0),
+        "timed_out": bool(body.get("timed_out")),
+        "error": bool(body.get("error")),
+    }
+
+
 async def _execute_code_subprocess(
     code: str,
     stdin_data: str,
@@ -108,21 +171,14 @@ async def _execute_code_subprocess(
     """
     sandbox_url = os.environ.get("SANDBOX_SERVICE_URL")
     if sandbox_url:
-        try:
-            async with httpx.AsyncClient(timeout=time_limit_ms / 1000.0 + 3.0) as client:
-                resp = await client.post(
-                    f"{sandbox_url.rstrip('/')}/execute",
-                    json={
-                        "code": code,
-                        "stdin_data": stdin_data,
-                        "language": language,
-                        "time_limit_ms": time_limit_ms,
-                    },
-                )
-                if resp.status_code == 200:
-                    return resp.json()
-        except Exception as e:
-            logger.warning(f"Remote sandbox invocation failed, falling back to local sandbox: {e}")
+        # Once a remote sandbox is configured it is the ONLY place candidate code may run.
+        # Any failure is reported as an error verdict; we never fall back to executing the
+        # code on the API host (which holds the process's secrets and filesystem).
+        return await _execute_remote(sandbox_url, code, stdin_data, language, time_limit_ms)
+
+    if not _local_execution_allowed():
+        logger.error("local_code_execution_refused", extra={"reason": "no SANDBOX_SERVICE_URL in non-development env"})
+        return _unavailable_result("Code execution sandbox is not configured.")
 
     config = _LANGUAGE_CONFIGS.get(language)
     if config is None:
@@ -214,11 +270,12 @@ async def run_code_against_tests(
 
     results = []
     passed = 0
-    verdict = "passed"
+    # With no tests nothing was verified, so an empty run must never report success.
+    verdict = "passed" if test_cases else "error"
 
     for i, tc in enumerate(test_cases):
-        stdin = tc.get("input", "")
-        expected = tc.get("expected_output", "").strip()
+        stdin = tc.get("input") or ""
+        expected = (tc.get("expected_output") or "").strip()
         is_hidden = bool(tc.get("is_hidden", False))
 
         exec_result = await _execute_code_subprocess(code, stdin, language, time_limit_ms)
