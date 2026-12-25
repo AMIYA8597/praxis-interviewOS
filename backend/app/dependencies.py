@@ -5,12 +5,14 @@ FastAPI dependencies: infrastructure handles and the authenticated principal.
 `get_current_candidate` -> {"id", "user_id", "profile_id"} for the caller's
                            candidate row (404 if onboarding not done yet)
 """
+import json
 import logging
 from typing import AsyncGenerator, Dict, Optional
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.auth import AuthError, AuthProviderUnavailable, verify_jwt
@@ -37,30 +39,48 @@ async def get_db_session(request: Request) -> AsyncGenerator[AsyncSession, None]
     session_factory = request.app.state.db_session_factory
     async with session_factory() as session:
         try:
-            auth_header = request.headers.get("Authorization")
-            if auth_header and auth_header.startswith("Bearer "):
-                token = auth_header.split(" ", 1)[1].strip()
-                redis = getattr(request.app.state, "redis_pool", None)
-                try:
-                    # RLS identity: derive claims ONLY from verified JWT
-                    claims = await verify_jwt(token, redis)
-                    sub = claims.get("sub")
-                    if sub:
-                        import json
-                        from sqlalchemy import text
-                        claims_str = json.dumps(claims)
-                        await session.execute(
-                            text("SELECT set_config('request.jwt.claims', :claims, true)"),
-                            {"claims": claims_str},
-                        )
-                except Exception:
-                    # Forged or invalid JWT fails verification: claims are NEVER set,
-                    # so RLS yields 0 rows for tenant queries.
-                    pass
+            claims_str = await _verified_claims_json(request)
+            if claims_str is not None:
+                _bind_rls_identity(session, claims_str)
             yield session
         except Exception:
             await session.rollback()
             raise
+
+
+async def _verified_claims_json(request: Request) -> Optional[str]:
+    """JSON of the verified JWT claims, or None. RLS identity comes ONLY from a verified token."""
+    auth_header = request.headers.get("Authorization")
+    if not (auth_header and auth_header.startswith("Bearer ")):
+        return None
+    token = auth_header.split(" ", 1)[1].strip()
+    redis = getattr(request.app.state, "redis_pool", None)
+    try:
+        claims = await verify_jwt(token, redis)
+    except Exception:
+        # Forged or invalid JWT fails verification: claims are NEVER set,
+        # so RLS yields 0 rows for tenant queries.
+        return None
+    return json.dumps(claims) if claims.get("sub") else None
+
+
+def _bind_rls_identity(session: AsyncSession, claims_str: str) -> None:
+    """Apply `request.jwt.claims` at the start of EVERY transaction on this session.
+
+    `set_config(..., is_local=true)` lasts only until the current transaction ends. Handlers
+    commit mid-request (e.g. upload_resume), and a one-off set would leave every later statement
+    in the same request without an identity, so RLS would silently return no rows.
+    """
+
+    def _apply(_session, _transaction, connection):
+        if connection.dialect.name == "sqlite":
+            return
+        connection.execute(
+            text("SELECT set_config('request.jwt.claims', :claims, true)"),
+            {"claims": claims_str},
+        )
+
+    event.listen(session.sync_session, "after_begin", _apply)
 
 
 async def get_redis(request: Request) -> Redis:

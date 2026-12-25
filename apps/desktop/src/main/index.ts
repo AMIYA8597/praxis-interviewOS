@@ -1,8 +1,8 @@
-import { app, BrowserWindow, ipcMain, Menu, globalShortcut, desktopCapturer } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, globalShortcut, desktopCapturer } from 'electron';
 import * as path from 'path';
 import isDev from 'electron-is-dev';
 import { getAudioSources, setupAudioCapture } from './audio';
-import { getCredential, saveCredential } from './storage';
+import { deleteCredential, getCredential, saveCredential } from './storage';
 import { setupScreenshotCapture, cleanupScreenshotCapture } from './capture';
 
 let mainWindow: BrowserWindow | null = null;
@@ -28,10 +28,32 @@ const createWindow = () => {
   if (isDev) mainWindow.webContents.openDevTools();
 
   mainWindow.on('close', (event) => {
-    if (isSessionActive) {
-      event.preventDefault();
-      mainWindow?.webContents.send('app.confirmQuit');
-    }
+    if (!isSessionActive || !mainWindow) return;
+    // Nothing in the renderer listens for 'app.confirmQuit', so the old handler left the window
+    // impossible to close during a session. Ask here, in the main process, instead.
+    event.preventDefault();
+    const win = mainWindow;
+    dialog
+      .showMessageBox(win, {
+        type: 'question',
+        buttons: ['Leave', 'Stay'],
+        defaultId: 1,
+        cancelId: 1,
+        message: 'An interview session is still active.',
+        detail: 'Leaving now ends the session on this device.',
+      })
+      .then(({ response }) => {
+        if (response === 0) {
+          isSessionActive = false;
+          win.close();
+        }
+      })
+      .catch((err) => console.error('Close confirmation failed:', err));
+  });
+
+  // Drop the reference once the window is gone so 'activate' (macOS) can recreate it.
+  mainWindow.on('closed', () => {
+    mainWindow = null;
   });
 
   setupScreenshotCapture(mainWindow);
@@ -151,11 +173,12 @@ ipcMain.handle('storage.get', (_event, key: string) => {
 });
 
 ipcMain.handle('storage.delete', (_event, key: string) => {
-  saveCredential(key, '');
+  // Remove the entry; writing an encrypted empty string left the key behind.
+  deleteCredential(key);
 });
 
 ipcMain.handle('auth.logout', (_event) => {
-  saveCredential('auth-token', '');
+  deleteCredential('auth-token');
   mainWindow?.webContents.send('auth.updated', '');
 });
 

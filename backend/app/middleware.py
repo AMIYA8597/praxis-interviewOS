@@ -39,11 +39,14 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             response.headers.setdefault("Cache-Control", "no-store")
             response.headers.setdefault("Pragma", "no-cache")
         # HSTS only makes sense over real HTTPS; omit it in dev to avoid locking out HTTP.
-        from packages.config.settings import Settings
-        try:
-            env = request.app.state.__dict__.get("settings_app_env") or Settings().APP_ENV
-        except Exception:
-            env = "development"
+        # app.state is a Starlette State object: attributes live behind getattr, not __dict__.
+        env = getattr(request.app.state, "settings_app_env", None)
+        if not env:
+            from packages.config.settings import Settings
+            try:
+                env = Settings().APP_ENV
+            except Exception:
+                env = "development"
         if env in ("staging", "production"):
             response.headers.setdefault(
                 "Strict-Transport-Security",
@@ -59,12 +62,28 @@ class RequestBodyLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next) -> Response:
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > self.MAX_BODY_BYTES:
-            return Response(
-                content='{"detail":"Request body too large"}',
-                status_code=413,
-                media_type="application/json",
-            )
+        if content_length:
+            # A malformed header is a client error; int() would raise and surface as a 500.
+            try:
+                declared = int(content_length)
+            except ValueError:
+                return Response(
+                    content='{"detail":"Invalid Content-Length header"}',
+                    status_code=400,
+                    media_type="application/json",
+                )
+            if declared < 0:
+                return Response(
+                    content='{"detail":"Invalid Content-Length header"}',
+                    status_code=400,
+                    media_type="application/json",
+                )
+            if declared > self.MAX_BODY_BYTES:
+                return Response(
+                    content='{"detail":"Request body too large"}',
+                    status_code=413,
+                    media_type="application/json",
+                )
         return await call_next(request)
 
 

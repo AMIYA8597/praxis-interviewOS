@@ -73,8 +73,10 @@ def sniff_mime(data: bytes) -> str:
             pass
         raise UnsupportedMediaTypeError("ZIP archive is not a valid DOCX document")
     if b"\x00" not in data[:8192]:
+        # Validate the whole payload: slicing at a fixed byte offset can split a multi-byte
+        # UTF-8 character and wrongly reject a valid long text file.
         try:
-            data[:65536].decode("utf-8")
+            data.decode("utf-8")
             return TXT
         except UnicodeDecodeError:
             pass

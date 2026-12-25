@@ -8,13 +8,14 @@ Runs candidate-submitted code in an isolated environment with:
 - Clean, empty temporary directory per execution
 """
 import asyncio
+import hmac
 import logging
 import os
 import sys
 import tempfile
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,8 @@ async def execute_code_locally(
         except asyncio.TimeoutError:
             try:
                 proc.kill()
+                # Reap the child so it does not linger as a zombie process.
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
             except Exception:
                 pass
             return {
@@ -155,8 +158,22 @@ async def health_live():
     return {"status": "ok", "service": "praxis-sandbox"}
 
 
+def _authorized(presented: str | None) -> bool:
+    """Constant-time check of the shared secret sent by the API as X-Sandbox-Token."""
+    expected = os.environ.get("SANDBOX_SHARED_SECRET", "")
+    if not expected or not presented:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
 @app.post("/execute", response_model=ExecuteResponse)
-async def execute_endpoint(req: ExecuteRequest):
+async def execute_endpoint(req: ExecuteRequest, x_sandbox_token: str | None = Header(default=None)):
+    # Anyone who can reach this port could otherwise run arbitrary code in this container.
+    # Fail closed: without a configured secret the service refuses all execution.
+    if not os.environ.get("SANDBOX_SHARED_SECRET"):
+        raise HTTPException(status_code=503, detail="Sandbox is not configured")
+    if not _authorized(x_sandbox_token):
+        raise HTTPException(status_code=401, detail="Invalid sandbox token")
     result = await execute_code_locally(
         code=req.code,
         stdin_data=req.stdin_data,

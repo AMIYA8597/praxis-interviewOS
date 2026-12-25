@@ -22,7 +22,7 @@ gcloud run deploy praxis-api \
   --min-instances=0 \
   --max-instances=3 \
   --timeout=300 \
-  --set-env-vars="APP_ENV=staging,STORAGE_BACKEND=local,ENABLE_RATE_LIMIT=true,DB_POOL_SIZE=2,DB_MAX_OVERFLOW=3,DB_POOL_RECYCLE_S=300,LOG_LEVEL=INFO,OPENAI_BASE_URL=https://openrouter.ai/api/v1,OPENAI_MODEL=openai/gpt-3.5-turbo,LLM_PROVIDER=gemini,GEMINI_MODEL=gemini-2.0-flash-lite" \
+  --set-env-vars="APP_ENV=staging,STORAGE_BACKEND=local,ENABLE_RATE_LIMIT=true,TRUSTED_PROXY_COUNT=1,DB_POOL_SIZE=2,DB_MAX_OVERFLOW=3,DB_POOL_RECYCLE_S=300,LOG_LEVEL=INFO,OPENAI_BASE_URL=https://openrouter.ai/api/v1,OPENAI_MODEL=openai/gpt-3.5-turbo,LLM_PROVIDER=gemini,GEMINI_MODEL=gemini-2.0-flash-lite" \
   --set-secrets="DATABASE_URL=praxis-database-url:latest,REDIS_URL=praxis-redis-url:latest,SUPABASE_URL=praxis-supabase-url:latest,SUPABASE_ANON_KEY=praxis-supabase-anon-key:latest,OPENAI_API_KEY=praxis-openai-api-key:latest,FERNET_KEY=praxis-fernet-key:latest"
 
 API_URL=$(gcloud run services describe praxis-api \

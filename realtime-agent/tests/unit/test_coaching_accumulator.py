@@ -12,9 +12,13 @@ async def test_accumulator_cadence():
     acc.start_turn()
     acc.update_text("This is a test um uh sentence.")
     
-    # Wait for the 250ms cadence to fire at least once
-    await asyncio.sleep(0.3)
-    
+    # Wait (bounded) for the 250ms cadence to fire. A fixed sleep of 0.3s was only just longer
+    # than one tick and failed whenever the loop was starved, e.g. during the full suite.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 3.0
+    while mock_enqueue.call_count < 1 and loop.time() < deadline:
+        await asyncio.sleep(0.02)
+
     # It should have fired at least once
     assert mock_enqueue.call_count >= 1
     call_args = mock_enqueue.call_args[0]

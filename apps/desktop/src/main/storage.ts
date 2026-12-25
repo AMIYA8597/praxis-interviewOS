@@ -14,6 +14,15 @@ export function saveCredential(key: string, value: string) {
   fs.writeFileSync(STORAGE_FILE, JSON.stringify(data));
 }
 
+export function deleteCredential(key: string) {
+  if (!fs.existsSync(STORAGE_FILE)) return;
+  const data: Record<string, string> = JSON.parse(fs.readFileSync(STORAGE_FILE, 'utf-8'));
+  if (key in data) {
+    delete data[key];
+    fs.writeFileSync(STORAGE_FILE, JSON.stringify(data));
+  }
+}
+
 export function getCredential(key: string): string | null {
   if (!fs.existsSync(STORAGE_FILE)) return null;
   const data = JSON.parse(fs.readFileSync(STORAGE_FILE, 'utf-8'));

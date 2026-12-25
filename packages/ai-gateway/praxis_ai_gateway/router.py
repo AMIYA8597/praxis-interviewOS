@@ -10,7 +10,7 @@ import time
 from praxis_ai_gateway.base import LLMProvider, ProviderCapabilities
 from praxis_ai_gateway.registry import ModelRegistry
 from praxis_ai_gateway.resilience import CircuitBreaker, with_retries
-from praxis_ai_gateway.budget import BudgetGuard
+from praxis_ai_gateway.budget import BudgetExceededError, BudgetGuard, ConsentRequiredError
 from praxis_ai_gateway.persistence import as_uuid_str, resolve_db, safe_write
 from praxis_ai_gateway.errors import AIProviderNotConfiguredError
 
@@ -119,14 +119,20 @@ class GatewayRouter:
             model_id = config["model"]
             if not provider.capabilities().is_free_tier:
                 est_cost = (1000 / 1000 * config.get("cost_per_1k_input", 0.0)) + (1000 / 1000 * config.get("cost_per_1k_output", 0.0))
-                await self.budget_guard.check_consent(context.user_id)
-                await self.budget_guard.check_and_reserve(context.user_id, context.session_id, est_cost)
-            
+                try:
+                    await self.budget_guard.check_consent(context.user_id)
+                    await self.budget_guard.check_and_reserve(context.user_id, context.session_id, est_cost)
+                except (ConsentRequiredError, BudgetExceededError) as e:
+                    # Documented behaviour: a paid provider that is not allowed is skipped and the
+                    # next (free) candidate is tried. Raising here would fail the whole call.
+                    failure_reasons[provider.name] = str(e)
+                    continue
+
             breaker = CircuitBreaker(self.redis, self.db, provider.name, method_name)
             if not await breaker.can_execute():
                 failure_reasons[provider.name] = "Circuit breaker OPEN"
                 continue
-                
+
             async def _call():
                 return await getattr(provider, method_name)(*args, cancellation_token=cancellation_token, model=model_id, **kw)
                 
@@ -222,43 +228,54 @@ class GatewayRouter:
         
         for provider, config in candidates:
             model_id = config["model"]
+            est_cost = 0.0
             if not provider.capabilities().is_free_tier:
                 est_cost = (1000 / 1000 * config.get("cost_per_1k_input", 0.0)) + (1000 / 1000 * config.get("cost_per_1k_output", 0.0))
-                await self.budget_guard.check_consent(context.user_id)
-                await self.budget_guard.check_and_reserve(context.user_id, context.session_id, est_cost)
-                
+                try:
+                    await self.budget_guard.check_consent(context.user_id)
+                    await self.budget_guard.check_and_reserve(context.user_id, context.session_id, est_cost)
+                except (ConsentRequiredError, BudgetExceededError) as e:
+                    # Same contract as route(): skip this paid provider and try the next candidate.
+                    failure_reasons[provider.name] = str(e)
+                    continue
+
             breaker = CircuitBreaker(self.redis, self.db, provider.name, "stream")
             if not await breaker.can_execute():
                 failure_reasons[provider.name] = "Circuit breaker OPEN"
                 continue
-                
+
             from opentelemetry import trace
             tracer = trace.get_tracer(__name__)
             span = tracer.start_span("router_attempt")
             span.set_attribute("provider", provider.name)
             span.set_attribute("method", "stream")
-            
+
+            yielded_any = False
             try:
                 if last_provider:
                     await self._log_fallback(task, last_provider, provider.name, model_id, failure_reasons.get(last_provider, "Unknown"))
-                
+
                 gen = provider.stream(*args, cancellation_token=cancellation_token, model=model_id, **kw)
-                
+
                 # Check for mid-stream failure
                 completed_successfully = False
                 async for chunk in gen:
+                    yielded_any = True
                     yield chunk
                     if chunk.is_final:
                         completed_successfully = True
-                        
+
                 if not completed_successfully and not (cancellation_token and cancellation_token.is_cancelled()):
                     # It exited without yielding is_final! That's a truncated stream.
                     raise RuntimeError(f"Stream from {provider.name} terminated prematurely without is_final=True")
-                    
+
                 await breaker.record_success()
+                if est_cost > 0:
+                    # Streams carry no token counts, so the reserved estimate is what gets committed.
+                    await self.budget_guard.commit_spend(context.user_id, context.session_id, est_cost)
                 span.end()
                 return # Done successfully!
-                
+
             except Exception as e:
                 if isinstance(e, asyncio.CancelledError):
                     span.end()
@@ -268,9 +285,13 @@ class GatewayRouter:
                 span.end()
                 failure_reasons[provider.name] = str(e)
                 failure_exceptions[provider.name] = e
+                if yielded_any:
+                    # The caller already consumed part of this provider's output. Continuing with
+                    # another provider would splice two different answers together, so fail instead.
+                    raise
                 last_provider = provider.name
-                
-                # Fallback to next provider!
+
+                # Nothing was emitted yet: fall back to the next provider.
                 continue
 
         from praxis_ai_gateway.errors import ProviderAuthError, ProviderRateLimitError, ProviderTimeoutError

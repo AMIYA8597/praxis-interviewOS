@@ -2,13 +2,13 @@ import asyncio
 import numpy as np
 import os
 import uuid
-import uuid
 import time
 from typing import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 
-from faster_whisper import WhisperModel
-
+# faster-whisper is an optional, heavy dependency. Import it lazily so that importing the
+# transcription package (and the router that selects it) works without it installed; the
+# error surfaces only when a local model is actually needed.
 from .protocol import RealtimeTranscriber, TranscriptEvent, TranscriptionConfig
 
 # Global thread pool for CPU-bound transcription
@@ -17,13 +17,15 @@ _executor = ThreadPoolExecutor(max_workers=2)
 # Global model instance
 _model = None
 _MODEL_SIZE = os.environ.get("LOCAL_STT_MODEL", "small")
-# NOTE: We use "small" (multilingual) instead of "small.en" to support Hinglish/code-switching 
+# NOTE: We use "small" (multilingual) instead of "small.en" to support Hinglish/code-switching
 # as explicitly tested in Phase 3.5, trading a tiny bit of latency/English-accuracy for language flexibility.
 
-def _get_model() -> WhisperModel:
+def _get_model():
     global _model
     if _model is None:
         import logging
+        from faster_whisper import WhisperModel
+
         logging.getLogger(__name__).info(f"Loading faster-whisper model '{_MODEL_SIZE}' on CPU (FP32)...")
         _model = WhisperModel(_MODEL_SIZE, device="cpu", compute_type="float32")
     return _model
@@ -34,11 +36,20 @@ class FasterWhisperTranscriber(RealtimeTranscriber):
         self.config = None
         self.queue = asyncio.Queue()
         self.session_start = time.perf_counter()
+        self._tasks: set = set()
 
     async def connect(self, config: TranscriptionConfig) -> None:
         self.config = config
-        # Trigger model load in background if not loaded
-        asyncio.get_running_loop().run_in_executor(_executor, _get_model)
+        # Trigger model load in background if not loaded. Log failures: nobody awaits this future,
+        # so without the callback a broken model load would be silent until the first transcription.
+        load_future = asyncio.get_running_loop().run_in_executor(_executor, _get_model)
+
+        def _log_load_failure(fut):
+            if not fut.cancelled() and fut.exception() is not None:
+                import logging
+                logging.getLogger(__name__).error(f"faster-whisper model load failed: {fut.exception()}")
+
+        load_future.add_done_callback(_log_load_failure)
 
     async def send_audio(self, pcm_chunk: bytes) -> None:
         self.buffer.extend(pcm_chunk)
@@ -50,9 +61,12 @@ class FasterWhisperTranscriber(RealtimeTranscriber):
         audio_data = bytes(self.buffer)
         self.buffer.clear()
         
-        # Schedule transcription in threadpool
+        # Schedule transcription in threadpool. Keep a strong reference: the event loop only holds
+        # weak references to tasks, so an unreferenced task can be garbage-collected mid-flight.
         loop = asyncio.get_running_loop()
-        loop.create_task(self._transcribe_segment(audio_data))
+        task = loop.create_task(self._transcribe_segment(audio_data))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _transcribe_segment(self, audio_data: bytes):
         try:
@@ -106,4 +120,7 @@ class FasterWhisperTranscriber(RealtimeTranscriber):
             yield event
 
     async def close(self) -> None:
+        # The session is over: in-flight segment transcriptions have no consumer left.
+        for task in list(self._tasks):
+            task.cancel()
         await self.queue.put(None)

@@ -16,7 +16,10 @@ logger = logging.getLogger(__name__)
 
 @job()
 async def generate_embeddings(ctx: Dict[str, Any], document_id, batch_size: int = 32):
-    db = ctx["db_engine"]
+    # System backfill keyed by an internal document id. It runs without an end-user RLS
+    # identity (no JWT claims are set), so under an RLS-enforced role it would see zero rows and
+    # silently do nothing. The elevated engine is the correct principal for this job.
+    db = ctx.get("admin_db_engine") or ctx["db_engine"]
     async with db.connect() as conn:
         rows = (
             await conn.execute(

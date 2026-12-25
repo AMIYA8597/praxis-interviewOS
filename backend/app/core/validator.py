@@ -19,7 +19,7 @@ def validate_models_config():
         logger.warning(f"models.yaml not found at {config_path}. Skipping validation.")
         return
 
-    with open(config_path, 'r') as file:
+    with open(config_path, 'r', encoding='utf-8') as file:
         try:
             config_data = yaml.safe_load(file)
         except yaml.YAMLError as exc:

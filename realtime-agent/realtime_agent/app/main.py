@@ -109,6 +109,12 @@ async def _authenticate(websocket: WebSocket, query_token: Optional[str]) -> Dic
 async def _load_session(factory, session_id: str, user_id: str) -> Optional[Dict[str, Any]]:
     """Ownership-checked lookup. Full grounding context loaded for candidate & JD."""
     async with factory() as db:
+        # Every query below runs as the owning profile (RLS identity), not anonymously.
+        if getattr(db.bind.dialect, "name", "") != "sqlite":
+            await db.execute(
+                text("SELECT set_config('request.jwt.claims', :claims, true)"),
+                {"claims": json.dumps({"sub": user_id})},
+            )
         try:
             row = (
                 await db.execute(
@@ -122,6 +128,14 @@ async def _load_session(factory, session_id: str, user_id: str) -> Optional[Dict
                 )
             ).first()
         except Exception:
+            # A failed statement aborts the Postgres transaction; roll back before the fallback query,
+            # then re-establish the RLS identity (rollback discards the transaction-local setting).
+            await db.rollback()
+            if getattr(db.bind.dialect, "name", "") != "sqlite":
+                await db.execute(
+                    text("SELECT set_config('request.jwt.claims', :claims, true)"),
+                    {"claims": json.dumps({"sub": user_id})},
+                )
             row = (
                 await db.execute(
                     text("""
@@ -641,7 +655,15 @@ async def _run_session(websocket: WebSocket, session_id: str, token: Optional[st
         # Speech-to-text (degrades gracefully: without STT the client can send
         # `candidate.text_answer` frames and the interview continues text-only).
         try:
-            from praxis_ai_gateway.transcription.router import select_transcriber
+            from praxis_ai_gateway.transcription.router import compute_local_rtf, select_transcriber
+
+            # The first RTF benchmark loads the whisper model (seconds of CPU work). Run it in a
+            # thread so it does not stall every other session on this event loop; the result is
+            # cached per process, so select_transcriber below returns immediately.
+            try:
+                await asyncio.to_thread(compute_local_rtf)
+            except Exception as e:
+                logger.warning("stt_rtf_benchmark_failed", extra={"error_type": type(e).__name__})
 
             transcriber = select_transcriber({}, {"LOCAL_ONLY_MODE": str(settings.LOCAL_ONLY_MODE).lower()}, enqueue_event)
             await transcriber.connect({"language": None})

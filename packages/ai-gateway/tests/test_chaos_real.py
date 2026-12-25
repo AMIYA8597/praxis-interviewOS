@@ -70,16 +70,15 @@ async def test_mid_stream_fallback():
 
     assert call.provider_name == "router_stream"
 
+    # Once the first provider has emitted output, switching to a backup would splice two
+    # different answers into one response. The failure must surface to the caller instead.
     chunks = []
-    async for chunk in call.result:
-        chunks.append(chunk.text)
+    with pytest.raises(RuntimeError, match="Mid-stream connection drop"):
+        async for chunk in call.result:
+            chunks.append(chunk.text)
 
-    # We should get Prefix chunks from failing, and then Backup chunks
-    text = "".join(chunks)
-    assert text == "Prefix chunks Backup completes it."
-
-    # Verify fallback was logged (stream path logs via _log_fallback, not db.execute)
-    assert len(fallback_calls) > 0
+    assert chunks == ["Prefix ", "chunks "]
+    assert fallback_calls == []  # no provider switch after output was emitted
 
 class MalformedStructuredProvider(LLMProvider):
     name = "malformed_provider"

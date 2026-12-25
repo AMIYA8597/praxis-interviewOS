@@ -6,7 +6,6 @@ import fakeredis.aioredis
 from praxis_ai_gateway.registry import ModelRegistry
 from praxis_ai_gateway.router import GatewayRouter, RoutingContext
 from praxis_ai_gateway.base import ProviderCapabilities, LLMResponse
-from praxis_ai_gateway.budget import ConsentRequiredError
 
 class FakeProvider:
     def __init__(self, name: str, is_free_tier: bool):
@@ -71,11 +70,12 @@ async def test_budget_guard(registry):
     
     db.execute.side_effect = [mock_result_usage, mock_result_prof]
     
-    with pytest.raises(ConsentRequiredError):
-        await router.route("reasoning", ctx_paid, "generate", [])
-        
+    # Without consent the paid provider is skipped (documented contract of check_consent) and the
+    # next, free candidate serves the call. The router must not raise ConsentRequiredError here.
+    res_skipped = await router.route("reasoning", ctx_paid, "generate", [])
+    assert res_skipped.provider_name == "groq"
     assert openai.call_count == 0
-    
+
     # Test 3: ZERO_SPEND_MODE=False, with consent
     # Let profiles check succeed
     mock_result_prof.scalar.return_value = True

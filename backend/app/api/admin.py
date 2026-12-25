@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.db.models import AuditLog, Candidate, Profile
-from backend.app.dependencies import get_ai_gateway, get_db_session, require_admin
+from backend.app.dependencies import get_ai_gateway, get_db_session, get_redis, invalidate_candidate_cache, require_admin
 from backend.app.exceptions import NotFoundError
 from backend.app.repositories.base import as_uuid, paginate
 from backend.app.schemas.common import COMMON_ERROR_RESPONSES
@@ -77,6 +77,7 @@ async def ban_user(
     req: BanRequest,
     admin: dict = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
+    redis=Depends(get_redis),
 ):
     result = await db.execute(update(Profile).where(Profile.id == req.user_id).values(is_banned=True))
     if not result.rowcount:
@@ -90,5 +91,8 @@ async def ban_user(
         )
     )
     await db.commit()
+    # get_current_candidate serves the candidate id from a Redis cache and skips the
+    # is_banned check on a hit, so the cache entry must go for the ban to take effect now.
+    await invalidate_candidate_cache(redis, str(req.user_id))
     logger.info("user_banned", extra={"target_user_id": str(req.user_id)})
     return {"status": "banned", "user_id": str(req.user_id), "reason": req.reason}
