@@ -404,7 +404,11 @@ jobs:
           docker logs ci-sandbox
           exit 1
         fi
-        docker logs ci-sandbox 2>&1 | grep sandbox_isolation_verified
+        if ! docker logs ci-sandbox 2>&1 | grep sandbox_isolation_verified; then
+          echo "praxis-sandbox did not log its isolation self-check; container logs:"
+          docker logs ci-sandbox
+          exit 1
+        fi
         if ! SANDBOX_URL=http://localhost:8001 SANDBOX_SHARED_SECRET="$SECRET" python3 scripts/check_sandbox_isolation.py; then
           docker logs ci-sandbox
           exit 1
