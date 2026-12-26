@@ -349,7 +349,14 @@ def _get_minimal_env(temp_dir: str) -> dict[str, str]:
     return env
 
 
-async def _spawn(cmd: list[str], workdir: str, confinement: _Confinement | None) -> asyncio.subprocess.Process:
+def _spawn(cmd: list[str], workdir: str, confinement: _Confinement | None) -> subprocess.Popen:
+    """Start a run with the standard library's subprocess, never the event loop's own spawn.
+
+    subprocess changes directory, then calls preexec_fn, then closes inherited descriptors and
+    executes, nothing else. Event loops differ: uvloop calls preexec_fn first and then its own
+    child setup, including setuid(<the server's uid>), which fails once the child has switched
+    to the run user.
+    """
     options: dict = {}
     report_r = report_w = -1
     if confinement is not None:
@@ -359,11 +366,11 @@ async def _spawn(cmd: list[str], workdir: str, confinement: _Confinement | None)
         options = {"preexec_fn": functools.partial(_best_effort_rlimits, _DEFAULT_MEMORY_LIMIT_KB)}
     try:
         try:
-            return await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            return subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=workdir,
                 env=_get_minimal_env(workdir),
                 **options,
@@ -378,6 +385,38 @@ async def _spawn(cmd: list[str], workdir: str, confinement: _Confinement | None)
     finally:
         if report_r >= 0:
             os.close(report_r)
+
+
+def _run(workdir: str, confinement: _Confinement | None, stdin_data: str, time_limit_ms: int) -> dict:
+    """Run solution.py in `workdir` once. Blocks: the event loop calls it in a worker thread."""
+    start = time.perf_counter()
+    proc = _spawn([sys.executable, "-u", "solution.py"], workdir, confinement)
+    try:
+        stdout_data, stderr_data = proc.communicate(stdin_data.encode(), timeout=time_limit_ms / 1000.0)
+    except subprocess.TimeoutExpired:
+        return {
+            "stdout": "",
+            "stderr": "Time limit exceeded.",
+            "runtime_ms": time_limit_ms,
+            "timed_out": True,
+            "error": False,
+        }
+    finally:
+        if proc.poll() is None:
+            # Kill and reap the child so it does not linger as a zombie process.
+            proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError):
+                pipe.close()
+    return {
+        "stdout": stdout_data.decode(errors="replace")[:10000],
+        "stderr": stderr_data.decode(errors="replace")[:2000],
+        "runtime_ms": int((time.perf_counter() - start) * 1000),
+        "timed_out": False,
+        "error": proc.returncode != 0,
+    }
 
 
 async def execute_code_locally(
@@ -414,35 +453,7 @@ async def execute_code_locally(
             for path in (tmp_dir, guard_file, code_file):
                 os.chown(path, confinement.run_as.uid, confinement.run_as.gid)
 
-        start = time.perf_counter()
-        proc = await _spawn([sys.executable, "-u", "solution.py"], tmp_dir, confinement)
-        try:
-            stdout_data, stderr_data = await asyncio.wait_for(
-                proc.communicate(input=stdin_data.encode()),
-                timeout=time_limit_ms / 1000.0,
-            )
-            elapsed_ms = int((time.perf_counter() - start) * 1000)
-            return {
-                "stdout": stdout_data.decode(errors="replace")[:10000],
-                "stderr": stderr_data.decode(errors="replace")[:2000],
-                "runtime_ms": elapsed_ms,
-                "timed_out": False,
-                "error": proc.returncode != 0,
-            }
-        except asyncio.TimeoutError:
-            return {
-                "stdout": "",
-                "stderr": "Time limit exceeded.",
-                "runtime_ms": time_limit_ms,
-                "timed_out": True,
-                "error": False,
-            }
-        finally:
-            if proc.returncode is None:
-                # Kill and reap the child so it does not linger as a zombie process.
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        return await asyncio.to_thread(_run, tmp_dir, confinement, stdin_data, time_limit_ms)
 
 
 # ── Startup self-check ────────────────────────────────────────────────────────

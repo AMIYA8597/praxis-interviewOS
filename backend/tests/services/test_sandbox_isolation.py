@@ -22,7 +22,9 @@ On Linux, against the real kernel, proves that:
 8. candidate code inherits no file descriptors besides stdin, stdout and stderr
 9. a failing confinement step is reported, and nothing runs
 10. as root, candidate code runs as the run user without groups, and never as root
+11. all of this holds under uvloop too, whose own spawn breaks the switch to the run user
 """
+import asyncio
 import contextlib
 import errno
 import json
@@ -35,7 +37,7 @@ import sys
 import textwrap
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -152,8 +154,8 @@ def test_isolation_failure_is_503_and_runs_nothing(monkeypatch):
 
     monkeypatch.setenv("SANDBOX_SHARED_SECRET", TOKEN)
     monkeypatch.setattr(sbx, "_prepare_confinement", refuse)
-    spawn = AsyncMock(side_effect=AssertionError("candidate code must not run unconfined"))
-    monkeypatch.setattr(sbx.asyncio, "create_subprocess_exec", spawn)
+    spawn = Mock(side_effect=AssertionError("candidate code must not run unconfined"))
+    monkeypatch.setattr(sbx.subprocess, "Popen", spawn)
 
     resp = TestClient(sbx.app).post("/execute", json={"code": "print(1)"}, headers={"X-Sandbox-Token": TOKEN})
 
@@ -360,6 +362,29 @@ def test_without_the_dumpable_hardening_the_server_refuses_to_start(sandbox_serv
 
 
 # ── In-process runs, on Linux ───────────────────────────────────────────────────
+
+@linux_only
+def test_runs_are_confined_whatever_the_event_loop():
+    """uvloop's own spawn calls setuid(<server uid>) after preexec_fn: as root, after the switch
+    to the run user, that fails. Runs therefore never go through the event loop's spawn."""
+    uvloop = pytest.importorskip("uvloop")
+    code = textwrap.dedent("""
+        import os, socket
+        try:
+            socket.socket()
+            print(os.getuid(), "socket created")
+        except OSError as exc:
+            print(os.getuid(), exc.errno)
+    """)
+    with asyncio.Runner(loop_factory=uvloop.new_event_loop) as runner:
+        result = runner.run(sbx.execute_code_locally(code, time_limit_ms=10000))
+
+    assert not result["error"], result["stderr"]
+    uid, outcome = result["stdout"].split()
+    assert outcome == str(errno.EPERM)
+    if ROOT:
+        assert int(uid) == sbx._run_user().uid
+
 
 @linux_only
 async def test_server_is_not_dumpable_once_it_runs_code():

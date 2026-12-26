@@ -311,6 +311,7 @@ jobs:
       uses: docker/setup-buildx-action@v3
 
     - name: Build all four images
+      id: build-images
       run: |
         docker build -f docker/Dockerfile.api -t praxis-api:ci-test --target production --load .
         docker build -f docker/Dockerfile.realtime -t praxis-realtime:ci-test --target production --load .
@@ -387,8 +388,10 @@ jobs:
         docker stop ci-redis && docker rm ci-redis
 
     # The sandbox refuses to start unless its own startup probe confirms the isolation; the
-    # script then checks it end to end through POST /execute, as the API calls it.
+    # script then checks it end to end through POST /execute, as the API calls it. Runs
+    # whenever the images built, even if an earlier image's check failed.
     - name: Run praxis-sandbox and verify candidate code isolation
+      if: ${{ !cancelled() && steps.build-images.outcome == 'success' }}
       run: |
         SECRET="ci-$(openssl rand -hex 24)"
         docker run -d --name ci-sandbox -p 8001:8001 -e SANDBOX_SHARED_SECRET="$SECRET" praxis-sandbox:ci-test
