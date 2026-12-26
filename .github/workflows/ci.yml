@@ -229,6 +229,13 @@ jobs:
       run: |
         python -m pytest backend/tests/ -x -q -rs -m "not live_provider"
 
+    # The suite above runs the sandbox isolation tests as the unprivileged runner user. The
+    # sandbox image runs its server as root and candidate code as another user: test that too.
+    - name: Run Sandbox Isolation Tests as root
+      run: |
+        sudo -E env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 SANDBOX_RUN_USER=nobody \
+          python -m pytest backend/tests/services/test_sandbox_isolation.py -q -rs -p no:cacheprovider
+
     # RLS files already ran above.
     - name: Run Remaining Python Tests
       run: |
@@ -378,6 +385,31 @@ jobs:
         curl -fsS http://localhost:8081/health/live || curl -fsS http://localhost:8081/health
         docker stop ci-worker && docker rm ci-worker
         docker stop ci-redis && docker rm ci-redis
+
+    # The sandbox refuses to start unless its own startup probe confirms the isolation; the
+    # script then checks it end to end through POST /execute, as the API calls it.
+    - name: Run praxis-sandbox and verify candidate code isolation
+      run: |
+        SECRET="ci-$(openssl rand -hex 24)"
+        docker run -d --name ci-sandbox -p 8001:8001 -e SANDBOX_SHARED_SECRET="$SECRET" praxis-sandbox:ci-test
+        for i in $(seq 1 30); do
+          if curl -fsS http://localhost:8001/health/live; then
+            echo " praxis-sandbox /health/live responded OK"
+            break
+          fi
+          sleep 1
+        done
+        if ! curl -fsS http://localhost:8001/health/live; then
+          echo "praxis-sandbox failed healthcheck; container logs:"
+          docker logs ci-sandbox
+          exit 1
+        fi
+        docker logs ci-sandbox 2>&1 | grep sandbox_isolation_verified
+        if ! SANDBOX_URL=http://localhost:8001 SANDBOX_SHARED_SECRET="$SECRET" python3 scripts/check_sandbox_isolation.py; then
+          docker logs ci-sandbox
+          exit 1
+        fi
+        docker stop ci-sandbox && docker rm ci-sandbox
 
     - name: Check for secrets in images
       run: |

@@ -159,8 +159,8 @@ deploys it before the API and points the API at it: `scripts/deploy.sh`,
 on it. Cloud Run rejects every other caller with HTTP 403 before the request reaches the container.
 The API fetches a Google ID token for its own service account from the metadata server (audience
 `SANDBOX_ID_TOKEN_AUDIENCE`, the sandbox URL) and also sends `SANDBOX_SHARED_SECRET` as
-`X-Sandbox-Token`. The shared secret is not relied on alone: candidate code runs as the same Unix user
-as the sandbox server and can read that process's environment. Options not taken:
+`X-Sandbox-Token`. IAM is the access boundary, and the shared secret is defense in depth. Candidate
+code cannot read the secret (see *Isolation of candidate code* below). Options not taken:
 
 - `--ingress=internal`: the API would need Direct VPC egress with all traffic routed through a VPC,
   plus Cloud NAT for its internet egress (Supabase, Redis, LLM providers). The script-based
@@ -169,13 +169,64 @@ as the sandbox server and can read that process's environment. Options not taken
   and bypass the API's authentication and rate limits.
 
 **Runtime identity.** `praxis-sandbox-sa` holds no project roles, only `secretAccessor` on
-`praxis-sandbox-shared-secret`. Candidate code can reach the metadata server and act as this account,
-so it must stay powerless. Never let the sandbox run as the default compute service account.
+`praxis-sandbox-shared-secret`. Candidate code has no network access and so cannot reach the metadata
+server. Still, treat it as able to act as this account: the account must stay powerless. Never let the
+sandbox run as the default compute service account.
+
+**Isolation of candidate code.** Each run is a child process of the sandbox server, confined by the
+kernel rather than by Python (details in `backend/app/sandbox_service.py`):
+
+- It runs as the unprivileged `candidate` user (uid 10002): no capabilities, no supplementary
+  groups, no home. The server runs as root only so that it can make that switch. Candidate code
+  never runs as root, and without that user the service runs nothing.
+- The server sets `PR_SET_DUMPABLE=0`. Its memory and `/proc/<pid>/environ`, which holds
+  `SANDBOX_SHARED_SECRET`, are then closed to candidate code even at the same uid. As root they
+  are closed to `candidate` anyway.
+- A seccomp filter, installed with `no_new_privs`, makes `socket(2)` fail with EPERM for every
+  address family and blocks io_uring. So the code has no network access, the metadata server
+  included, whether it uses `socket`, `import _socket`, ctypes or another binary. The filter also
+  denies ptrace, `process_vm_readv`/`writev`, `pidfd_getfd`, `unshare` and `setns`. AF_UNIX stream
+  `socketpair(2)` still works, for asyncio.
+- rlimits: 64 MiB of address space, no further processes or threads, 64 open files. Each run also
+  has a wall-clock limit, a fresh empty working directory and a minimal environment.
+
+At startup the service runs a probe through the same path. It refuses to start unless the probe
+runs unprivileged, cannot open a socket, and finds `SANDBOX_SHARED_SECRET` in no readable
+`/proc/<pid>/environ`. Otherwise it logs `sandbox_isolation_verified`. On Cloud Run, a revision
+where the isolation does not hold therefore never becomes ready, and the previous revision keeps
+serving. CI runs the isolation tests as an unprivileged user and as root, and runs
+`scripts/check_sandbox_isolation.py` against the image. To check a deployment, look for the
+`sandbox_isolation_verified` line in the sandbox's logs, or run the same script through an
+authenticated proxy (needs `roles/run.invoker` on `praxis-sandbox`):
+
+```bash
+gcloud run services proxy praxis-sandbox --region=asia-south1 --port=8001 --project=PROJECT_ID &
+SANDBOX_URL=http://localhost:8001 \
+SANDBOX_SHARED_SECRET="$(gcloud secrets versions access latest --secret=praxis-sandbox-shared-secret --project=PROJECT_ID)" \
+python3 scripts/check_sandbox_isolation.py
+```
+
+Not covered:
+
+- A network-level block. An empty network namespace, or firewall rules for the candidate's uid,
+  needs `CAP_SYS_ADMIN` or `CAP_NET_ADMIN`. Docker does not grant those by default, so neither
+  docker-compose nor CI could use or test them, and Cloud Run does not document them. Routing the
+  sandbox's egress into a VPC without NAT (Direct VPC egress, `--vpc-egress=all-traffic`) would block
+  the internet but not the metadata server, and this deployment has no VPC. The seccomp filter
+  blocks both.
+- State left between runs on one instance. Candidate code can still write outside its working
+  directory (`/tmp`, `/var/tmp`, `/dev/shm`, SysV IPC), and later runs on the same instance can
+  read it, e.g. a hidden test's input saved by one run and printed by a later one.
+- All runs share the `candidate` user. With `--concurrency=1` (Cloud Run) only one runs at a time.
+  Under docker-compose, concurrent runs can see each other's files.
+- Kernel attack surface beyond the filter is left to the platform: Docker's default seccomp
+  profile, Cloud Run gen2's VM sandbox.
+- Outside Linux (development on Windows or macOS) none of this applies.
 
 **Limits.** 1 vCPU, 512 MiB, concurrency 1 (one candidate's code per instance and a full CPU for fair
 time limits), min 0 / max 2 instances in staging and 0 / 5 in production, and a 30 s request timeout
 (a run is capped at 10 s). It uses the gen2 execution environment, a full Linux kernel, so the
-sandbox's rlimits behave as in CI. The first run after the sandbox has scaled to zero includes a cold
+sandbox's rlimits, seccomp filter and uid switch behave as in CI. The first run after the sandbox has scaled to zero includes a cold
 start of a second or two.
 
 | Variable | Service | Value |

@@ -1,16 +1,21 @@
 # syntax=docker/dockerfile:1.7
 # ── praxis-sandbox production image ──────────────────────────────────────────
-# Sandboxed code execution service with zero application secrets and no egress.
+# Runs candidate code for the API. Zero application secrets (only SANDBOX_SHARED_SECRET), and
+# candidate code runs as an unprivileged user under a seccomp filter without network access
+# (see backend/app/sandbox_service.py).
 
 FROM python:3.11.11-slim AS production
 
 LABEL org.opencontainers.image.source="https://github.com/praxis/interviewOS"
 LABEL org.opencontainers.image.description="PRAXIS Isolated Sandbox Service"
 
+# `candidate` runs the submitted code: no home, no login shell, no supplementary groups, and no
+# process other than candidate code ever runs as it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 10001 sandbox && useradd -u 10001 -r -g sandbox -m -d /home/sandbox sandbox
+    && groupadd -g 10002 candidate \
+    && useradd -u 10002 -g candidate -r -M -d /nonexistent -s /usr/sbin/nologin candidate
 
 WORKDIR /app
 
@@ -18,7 +23,11 @@ RUN pip install --no-cache-dir fastapi==0.115.5 uvicorn==0.32.1 httpx==0.28.1 py
 
 COPY backend/app/sandbox_service.py /app/sandbox_service.py
 
-USER sandbox
+# The server runs as root only so that it can start every run as `candidate` (the child drops
+# to it before exec). Candidate code never runs as root: without that user the service refuses
+# to run code. As root the server's /proc/<pid>/environ, which holds SANDBOX_SHARED_SECRET, is
+# also closed to `candidate`.
+USER root
 
 EXPOSE 8001
 
