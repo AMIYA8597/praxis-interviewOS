@@ -191,8 +191,9 @@ kernel rather than by Python (details in `backend/app/sandbox_service.py`):
   has a wall-clock limit, a fresh empty working directory and a minimal environment.
 
 At startup the service runs a probe through the same path. It refuses to start unless the probe
-runs unprivileged, cannot open a socket, and finds `SANDBOX_SHARED_SECRET` in no readable
-`/proc/<pid>/environ`. Otherwise it logs `sandbox_isolation_verified`. On Cloud Run, a revision
+runs unprivileged, cannot open a socket or read the server's environment, and finds
+`SANDBOX_SHARED_SECRET` in no readable `/proc/<pid>/environ`. When all of that holds, it logs
+`sandbox_isolation_verified`. On Cloud Run, a revision
 where the isolation does not hold therefore never becomes ready, and the previous revision keeps
 serving. CI runs the isolation tests as an unprivileged user and as root, and runs
 `scripts/check_sandbox_isolation.py` against the image. To check a deployment, look for the
@@ -226,8 +227,8 @@ Not covered:
 **Limits.** 1 vCPU, 512 MiB, concurrency 1 (one candidate's code per instance and a full CPU for fair
 time limits), min 0 / max 2 instances in staging and 0 / 5 in production, and a 30 s request timeout
 (a run is capped at 10 s). It uses the gen2 execution environment, a full Linux kernel, so the
-sandbox's rlimits, seccomp filter and uid switch behave as in CI. The first run after the sandbox has scaled to zero includes a cold
-start of a second or two.
+sandbox's rlimits, seccomp filter and uid switch behave as in CI. The first run after the sandbox
+has scaled to zero includes a cold start of a second or two.
 
 | Variable | Service | Value |
 |---|---|---|
