@@ -13,7 +13,7 @@
 | **API** | `docker/Dockerfile.api` | `python:3.11.11-slim` | `praxis` (10001) | `GET /health` (port 8000) | 512Mi / 1024Mi | 1.0 / 2.0 | `${REGISTRY}/praxis-api:${SHORT_SHA}` |
 | **Realtime Agent** | `docker/Dockerfile.realtime` | `python:3.11.11-slim` | `praxis` (10001) | `GET /health` (port 8080) | 1024Mi / 2048Mi | 1.0 / 2.0 | `${REGISTRY}/praxis-realtime:${SHORT_SHA}` |
 | **ARQ Worker** | `docker/Dockerfile.worker` | `python:3.11.11-slim` | `praxis` (10001) | `GET /health` (port 8080) | 1024Mi / 2048Mi | 1.0 / 2.0 | `${REGISTRY}/praxis-worker:${SHORT_SHA}` |
-| **Sandbox** | `docker/Dockerfile.sandbox` | `python:3.11.11-slim` | `sandbox` (10001) | `GET /health/live` (port 8001) | 256Mi / 512Mi | 0.5 / 1.0 | `${REGISTRY}/praxis-sandbox:${SHORT_SHA}` |
+| **Sandbox** | `docker/Dockerfile.sandbox` | `python:3.11.11-slim` | server `root`; candidate code `candidate` (10002) | `GET /health/live` (port 8001) | 256Mi / 512Mi | 0.5 / 1.0 | `${REGISTRY}/praxis-sandbox:${SHORT_SHA}` |
 
 ---
 
@@ -39,9 +39,12 @@
 ### 2.4 Sandbox Service Verification
 - **Command:** `docker build -f docker/Dockerfile.sandbox -t praxis-sandbox:test --target production .`
 - **Isolation Checks:**
-  - Non-root execution verified (`whoami` -> `sandbox`).
-  - Read-only root filesystem with ephemeral `/tmp`.
-  - Network egress disabled (`--network none` in execution run).
+  - Candidate code runs as `candidate` (uid 10002), never as root. The server runs as root only to
+    switch to that user.
+  - Candidate code has no network access: a seccomp filter makes `socket(2)` fail with EPERM.
+  - Candidate code cannot read `SANDBOX_SHARED_SECRET` from any `/proc/<pid>/environ`.
+  - The service refuses to start unless its startup probe confirms all three. CI also runs
+    `scripts/check_sandbox_isolation.py` against the image. See `docs/BACKEND_DEPLOYMENT.md`.
 
 ---
 
