@@ -23,6 +23,7 @@ On Linux, against the real kernel, proves that:
 9. a failing confinement step is reported, and nothing runs
 10. as root, candidate code runs as the run user without groups, and never as root
 """
+import contextlib
 import errno
 import json
 import os
@@ -285,20 +286,24 @@ def sandbox_server(tmp_path):
         log_file.close()
 
 
-def _client_when_serving(proc, uds: Path, log: Path, timeout: float = 30.0) -> httpx.Client:
-    client = httpx.Client(transport=httpx.HTTPTransport(uds=str(uds)), base_url="http://sandbox", timeout=30.0)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            pytest.fail(f"the sandbox server exited with {proc.returncode}:\n{log.read_text(errors='replace')}")
-        if uds.exists():
-            try:
-                if client.get("/health/live").status_code == 200:
-                    return client
-            except httpx.TransportError:
-                pass
-        time.sleep(0.1)
-    pytest.fail(f"the sandbox server did not start:\n{log.read_text(errors='replace')}")
+@contextlib.contextmanager
+def _client_when_serving(proc, uds: Path, log: Path, timeout: float = 30.0):
+    """Yields a client for the server on `uds` once it answers /health/live."""
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(uds)), base_url="http://sandbox", timeout=30.0) as client:
+        deadline = time.monotonic() + timeout
+        while True:
+            if proc.poll() is not None:
+                pytest.fail(f"the sandbox server exited with {proc.returncode}:\n{log.read_text(errors='replace')}")
+            if uds.exists():
+                try:
+                    if client.get("/health/live").status_code == 200:
+                        break
+                except httpx.TransportError:
+                    pass
+            if time.monotonic() >= deadline:
+                pytest.fail(f"the sandbox server did not start:\n{log.read_text(errors='replace')}")
+            time.sleep(0.1)
+        yield client
 
 
 @pytest.fixture
